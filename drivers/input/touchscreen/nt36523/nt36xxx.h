@@ -121,7 +121,7 @@ struct nvt_ts_data {
 	struct notifier_block pen_charge_state_notifier;
 	uint16_t addr;
 	int8_t phys[32];
-#if defined(CONFIG_FB)
+#if defined(CONFIG_FB) || defined(CONFIG_DRM)
 #ifdef CONFIG_DRM
 	struct notifier_block drm_notif;
 #else
