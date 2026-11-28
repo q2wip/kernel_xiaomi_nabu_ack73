@@ -1328,7 +1328,19 @@ static int qcom_slim_ngd_runtime_resume(struct device *dev)
 static int qcom_slim_ngd_enable(struct qcom_slim_ngd_ctrl *ctrl, bool enable)
 {
 	if (enable) {
-		int ret = qcom_slim_qmi_init(ctrl, false);
+		int ret, tries = 0;
+
+		/*
+		 * gbos-nabu: sul Pad 5 il servizio SLIMbus dell'ADSP a volte non risponde subito dopo
+		 * l'avvio (select_inst -> -ETIMEDOUT) e senza nuovi tentativi la scheda audio non parte.
+		 */
+		do {
+			ret = qcom_slim_qmi_init(ctrl, false);
+			if (!ret)
+				break;
+			dev_warn(ctrl->dev, "qmi init fail (tentativo %d), ret:%d\n", tries + 1, ret);
+			msleep(1000);
+		} while (++tries < 10);
 
 		if (ret) {
 			dev_err(ctrl->dev, "qmi init fail, ret:%d, state:%d\n",
