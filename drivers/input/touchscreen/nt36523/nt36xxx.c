@@ -1121,6 +1121,20 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 //				printk("x=%d,y=%d,p=%d,tx=%d,ty=%d,d=%d,b1=%d,b2=%d,bat=%d\n", pen_x, pen_y, pen_pressure,
 //						pen_tilt_x, pen_tilt_y, pen_distance, pen_btn1, pen_btn2, pen_battery);
 
+				/*
+				 * gbos-nabu: sul pannello CSOT del Pad 5 la penna riporta in pen_x la posizione
+				 * lungo il lato lungo (contata dal lato opposto) e in pen_y quella lungo il lato
+				 * corto, al contrario del dito. Si riporta nello stesso sistema del touch.
+				 */
+				{
+					uint32_t raw_x = pen_x, raw_y = pen_y;
+					int32_t raw_tx = pen_tilt_x;
+
+					pen_x = raw_y;
+					pen_y = (ts->abs_y_max * 8 - 1) > raw_x ? (ts->abs_y_max * 8 - 1) - raw_x : 0;
+					pen_tilt_x = pen_tilt_y;
+					pen_tilt_y = -raw_tx;
+				}
 				input_report_abs(ts->pen_input_dev, ABS_X, pen_x);
 				input_report_abs(ts->pen_input_dev, ABS_Y, pen_y);
 				input_report_abs(ts->pen_input_dev, ABS_PRESSURE, pen_pressure);
