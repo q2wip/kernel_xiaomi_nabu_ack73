@@ -747,6 +747,11 @@ struct regmap_config cs35l41_regmap_i2c = {
 	.readable_reg = cs35l41_readable_reg,
 	.precious_reg = cs35l41_precious_reg,
 	.cache_type = REGCACHE_MAPLE,
+	/*
+	 * gbos-nabu: il firmware DSP viene scritto in blocchi fino a ~20 KB; su I2C a 100 kHz servono ~1,8 s,
+	 * oltre il timeout di 1 s del controller Qualcomm GENI (-ETIMEDOUT). A pezzi da 4 KB (~0,4 s) passa.
+	 */
+	.max_raw_write = 4096,
 };
 EXPORT_SYMBOL_GPL(cs35l41_regmap_i2c);
 
