@@ -567,12 +567,19 @@ static const struct qcom_pdm_domain_data *sm7150_domains[] = {
 	NULL,
 };
 
+/*
+ * gbos-nabu: come sm8350 per l'ADSP (root_pd con "tms/pdr_enabled" + charger_pd) e con lo SLPI:
+ * con la tabella minima il servizio QMI SLIMbus dell'ADSP non rispondeva e la scheda audio non partiva.
+ */
 static const struct qcom_pdm_domain_data *sm8150_domains[] = {
 	&adsp_audio_pd,
-	&adsp_root_pd,
+	&adsp_root_pd_pdr,
+	&adsp_charger_pd,
 	&cdsp_root_pd,
 	&mpss_root_pd_gps,
 	&mpss_wlan_pd,
+	&slpi_root_pd,
+	&slpi_sensor_pd,
 	NULL,
 };
 
