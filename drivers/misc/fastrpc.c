@@ -1099,7 +1099,12 @@ static int fastrpc_get_args(u32 kernel, struct fastrpc_invoke_ctx *ctx)
 
 	ctx->msg_sz = pkt_size;
 
-	if (ctx->fl->sctx->sid)
+	/*
+	 * gbos-nabu (da "misc: fastrpc: Allocate message buffer from remote heap for sensors PD", Robin Snyders):
+	 * il sensors PD di SLPI (SM8150) si aspetta il buffer dei messaggi nella memoria fisica del remote heap;
+	 * allocato tramite la SMMU dava un context fault all'attach e il DSP andava in crash.
+	 */
+	if (ctx->fl->sctx->sid && ctx->fl->pd != SENSORS_PD)
 		err = fastrpc_buf_alloc(ctx->fl, dev, pkt_size, &ctx->buf);
 	else
 		err = fastrpc_remote_heap_alloc(ctx->fl, dev, pkt_size, &ctx->buf);
