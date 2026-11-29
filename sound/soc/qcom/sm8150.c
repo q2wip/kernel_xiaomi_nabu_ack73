@@ -38,12 +38,13 @@ static unsigned int tdm_slot_offset[8] = {0, 4, 8, 12, 16, 20, 24, 28};
 static const struct {
 	unsigned int rx[1];
 } cs35l41_tdm_channel_map[] = {
-	/* l'AFE (maschera 0x44) manda il canale sinistro nello slot 2 e il destro nello slot 6; con I2S su tutti
-	 * gli ampli il frame del codec coincide con quello dell'AFE */
-	{.rx = {6}}, /* BR */
-	{.rx = {6}}, /* TR */
-	{.rx = {2}}, /* BL */
-	{.rx = {2}}, /* TL */
+	/* DSP_A su tutti gli ampli: il frame del codec è sfasato di mezzo frame rispetto all'AFE (maschera 0x44):
+	 * il canale sinistro dell'AFE (slot 2) arriva nello slot 6 del codec, il destro (slot 6) nello slot 2.
+	 * Verificato: con DSP_A lo slot 6 suona (era l'unico ampli funzionante, BR) */
+	{.rx = {2}}, /* BR */
+	{.rx = {2}}, /* TR */
+	{.rx = {6}}, /* BL */
+	{.rx = {6}}, /* TL */
 };
 
 static int sm8150_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
@@ -310,7 +311,7 @@ static int sm8150_snd_startup(struct snd_pcm_substream *substream)
 
 	switch (cpu_dai->id) {
 	case QUATERNARY_TDM_RX_0:
-		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
+		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_DSP_A;
 		if (++(data->quat_tdm_clk_count) == 1) {
 			snd_soc_dai_set_sysclk(cpu_dai,
 				Q6AFE_LPASS_CLK_ID_QUAD_TDM_IBIT,
