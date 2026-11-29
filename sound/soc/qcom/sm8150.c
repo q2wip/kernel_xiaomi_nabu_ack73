@@ -38,10 +38,12 @@ static unsigned int tdm_slot_offset[8] = {0, 4, 8, 12, 16, 20, 24, 28};
 static const struct {
 	unsigned int rx[1];
 } cs35l41_tdm_channel_map[] = {
+	/* l'AFE (maschera 0x44) manda il canale sinistro nello slot 2 e il destro nello slot 6; con I2S su tutti
+	 * gli ampli il frame del codec coincide con quello dell'AFE */
 	{.rx = {6}}, /* BR */
-	{.rx = {7}}, /* TR */
-	{.rx = {6}}, /* BL */
-	{.rx = {7}}, /* TL */
+	{.rx = {6}}, /* TR */
+	{.rx = {2}}, /* BL */
+	{.rx = {2}}, /* TL */
 };
 
 static int sm8150_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
@@ -303,18 +305,21 @@ static int sm8150_snd_startup(struct snd_pcm_substream *substream)
 	struct snd_soc_card *card = rtd->card;
 	struct sm8150_snd_data *data = snd_soc_card_get_drvdata(card);
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
-	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
+	struct snd_soc_dai *codec_dai;
+	int i;
 
 	switch (cpu_dai->id) {
 	case QUATERNARY_TDM_RX_0:
-		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_DSP_A;
+		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
 		if (++(data->quat_tdm_clk_count) == 1) {
 			snd_soc_dai_set_sysclk(cpu_dai,
 				Q6AFE_LPASS_CLK_ID_QUAD_TDM_IBIT,
 				12288000, SNDRV_PCM_STREAM_PLAYBACK);
 		}
 		snd_soc_dai_set_fmt(cpu_dai, fmt);
-		snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
+		/* formato su tutti e 4 gli amplificatori, non solo sul primo */
+		for_each_rtd_codec_dais(rtd, i, codec_dai)
+			snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
 		break;
 	case SLIMBUS_0_RX...SLIMBUS_6_TX:
 		break;
