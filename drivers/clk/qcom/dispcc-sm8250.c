@@ -1151,7 +1151,11 @@ static struct gdsc mdss_gdsc = {
 		.name = "mdss_gdsc",
 	},
 	.pwrsts = PWRSTS_OFF_ON,
-	.flags = HW_CTRL | RETAIN_FF_ENABLE,
+	/*
+	 * gbos-nabu: software control, as the downstream SDE driver does for video-mode panels. In hardware control
+	 * a GDSC that failed to power up (see the probe) went unnoticed and the first register access crashed.
+	 */
+	.flags = RETAIN_FF_ENABLE,
 };
 
 static struct clk_regmap *disp_cc_sm8250_clocks[] = {
@@ -1375,7 +1379,17 @@ static int disp_cc_sm8250_probe(struct platform_device *pdev)
 
 	ret = qcom_cc_really_probe(&pdev->dev, &disp_cc_sm8250_desc, regmap);
 
-	pm_runtime_put(&pdev->dev);
+	/*
+	 * gbos-nabu (Pad 5, sm8150): keep dispcc runtime-active, i.e. keep its MMCX vote (required-opps low_svs).
+	 * MDSS_GDSC is a subdomain of MMCX but has no performance state of its own: with dispcc runtime-suspended
+	 * (screen off) MMCX sat at level 0, and at screen on genpd turned MMCX "on" at level 0 and the GDSC could not
+	 * power up ("mdss_gdsc status stuck at 'off'"). In hardware control that went unnoticed and the first MDSS
+	 * register access gave an SError / silent reset; in software control the DSI PHY failed (-16) and the screen
+	 * stayed black. fw_devlink can't add the runtime-PM link mdss -> dispcc because of the dispcc <-> DSI PHY
+	 * clock cycle. Verified on the tablet: forcing dispcc active (power/control=on) fixed screen-on.
+	 */
+	if (ret || !of_device_is_compatible(pdev->dev.of_node, "qcom,sm8150-dispcc"))
+		pm_runtime_put(&pdev->dev);
 
 	return ret;
 }
