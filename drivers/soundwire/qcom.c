@@ -1730,6 +1730,7 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
 	}
 
 	clk_prepare_enable(ctrl->hclk);
+	enable_irq(ctrl->irq);   /* upstream 6c067677192f: interrupt only with the clock running */
 
 	if (ctrl->clock_stop_not_supported) {
 		reinit_completion(&ctrl->enumeration);
@@ -1813,6 +1814,7 @@ static int __maybe_unused swrm_runtime_suspend(struct device *dev)
 		}
 	}
 
+	disable_irq(ctrl->irq);   /* upstream 6c067677192f: no interrupt thread on registers losing their clock */
 	clk_disable_unprepare(ctrl->hclk);
 
 	usleep_range(300, 305);
@@ -1826,6 +1828,14 @@ static int __maybe_unused swrm_runtime_suspend(struct device *dev)
 }
 
 static const struct dev_pm_ops swrm_dev_pm_ops = {
+	/*
+	 * gbos-nabu: on WCD934x (SDM845/SM8150) this controller and its clock are reached over SLIMbus. Without system
+	 * sleep callbacks it stayed runtime-active with its 3 s autosuspend pending while the SLIMbus NGD was
+	 * force-suspended (the ADSP powers the bus down); the late autosuspend (or the wake interrupt on resume)
+	 * then talked to powered-down hardware: SoC reset when the screen turned off or on. Suspend it here, while
+	 * its parents (codec, SLIMbus) are still up, and cancel the pending autosuspend.
+	 */
+	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
 	SET_RUNTIME_PM_OPS(swrm_runtime_suspend, swrm_runtime_resume, NULL)
 };
 

@@ -126,6 +126,16 @@ int slim_do_transfer(struct slim_controller *ctrl, struct slim_msg_txn *txn)
 
 	if (!clk_pause_msg) {
 		ret = pm_runtime_get_sync(ctrl->dev);
+		/*
+		 * gbos-nabu: -EACCES = runtime PM disabled with the controller suspended, i.e. during system suspend or
+		 * resume after the controller went down. The transfer used to go ahead anyway on powered-down hardware
+		 * (SoC reset on Qualcomm NGD); refuse it. Other errors keep the old behaviour.
+		 */
+		if (ret == -EACCES) {
+			pm_runtime_put_noidle(ctrl->dev);
+			dev_warn_ratelimited(ctrl->dev, "transfer refused: controller suspended\n");
+			return ret;
+		}
 		if (ctrl->sched.clk_state != SLIM_CLK_ACTIVE) {
 			dev_err(ctrl->dev, "ctrl wrong state:%d, ret:%d\n",
 				ctrl->sched.clk_state, ret);
