@@ -28,6 +28,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_wakeup.h>
 #include <linux/property.h>
+#include <linux/sysfs.h>
 #include <linux/workqueue.h>
 
 #define PEN_DOCK_MAX_LINES	2

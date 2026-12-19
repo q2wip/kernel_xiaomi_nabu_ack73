@@ -349,6 +349,8 @@ static int smbx_ov_status(struct smb_chip *chip)
 		reg = BATTERY_CHARGER_STATUS_7;
 		mask = SMB5_CHARGER_ERROR_STATUS_BAT_OV_BIT;
 		break;
+	default:
+		return -EINVAL;
 	}
 
 	rc = regmap_read(chip->regmap, chip->base + reg, &val);
@@ -587,6 +589,8 @@ static int smb_get_prop_health(struct smb_chip *chip, int *val)
 		return smb2_get_prop_health(chip, val);
 	case SMB5:
 		return smb5_get_prop_health(chip, val);
+	default:
+		return -EINVAL;
 	}
 }
 
