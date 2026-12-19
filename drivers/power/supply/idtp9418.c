@@ -638,7 +638,8 @@ static int idtp9418_probe(struct i2c_client *client)
 		goto cleanup;
 	}
 	psy_desc->name = IDT_DRIVER_NAME;
-	psy_desc->type = POWER_SUPPLY_TYPE_WIRELESS;
+	/* gbos-nabu: non WIRELESS, altrimenti Android crede che si carichi il tablet (animazione di ricarica) */
+	psy_desc->type = POWER_SUPPLY_TYPE_UNKNOWN;
 	psy_desc->properties = idtp9418_props;
 	psy_desc->num_properties = ARRAY_SIZE(idtp9418_props);
 	psy_desc->get_property = idtp9418_get_property;
