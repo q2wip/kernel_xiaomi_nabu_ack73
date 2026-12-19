@@ -1202,4 +1202,10 @@ config MACSMC_POWER
 
 	  Say Y or M here if you have an Apple Silicon based Mac.
 
+config CHARGER_LN8000
+	tristate "LionSemi LN8000 charger driver"
+	depends on MFD_SPMI_PMIC
+	help
+	  Say Y here to enable the LionSemi LN8000 charger driver.
+
 endif # POWER_SUPPLY
