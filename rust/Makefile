@@ -19,7 +19,7 @@ always-$(CONFIG_RUST) += exports_helpers_generated.h
 endif
 # Missing prototypes are expected in the helpers since these are exported
 # for Rust only, thus there is no header nor prototypes.
-CFLAGS_REMOVE_helpers/helpers.o = -Wmissing-prototypes -Wmissing-declarations
+CFLAGS_REMOVE_helpers/helpers.o = -Wmissing-prototypes -Wmissing-declarations $(CC_FLAGS_LTO)
 
 always-$(CONFIG_RUST) += bindings/bindings_generated.rs bindings/bindings_helpers_generated.rs
 obj-$(CONFIG_RUST) += bindings.o pin_init.o kernel.o
@@ -703,6 +703,10 @@ ifdef CONFIG_PPC32
 endif
 
 ifdef CONFIG_MODVERSIONS
+# When CONFIG_LTO_CLANG + CONFIG_DEBUG_INFO_BTF is enabled, Rust objects are
+# built without debug info (see device BoardConfigCommon.mk) because pahole
+# cannot exclude Rust CUs from LTO-merged DWARF.  rule_rustc_library skips
+# gendwarfksyms in that configuration; no modules depend on Rust symbols.
 cmd_gendwarfksyms = $(if $(skip_gendwarfksyms),, \
 	$(call rust_exports,$@,"%s\n") | \
 	scripts/gendwarfksyms/gendwarfksyms \
@@ -711,11 +715,18 @@ cmd_gendwarfksyms = $(if $(skip_gendwarfksyms),, \
 		$@ >> $(dot-target).cmd)
 endif
 
+ifeq ($(CONFIG_LTO_CLANG)$(CONFIG_DEBUG_INFO_BTF),yy)
+define rule_rustc_library
+	$(call cmd_and_fixdep,rustc_library)
+	$(call cmd,gen_objtooldep)
+endef
+else
 define rule_rustc_library
 	$(call cmd_and_fixdep,rustc_library)
 	$(call cmd,gen_objtooldep)
 	$(call cmd,gendwarfksyms)
 endef
+endif
 
 define rule_rust_cc_library
 	$(call if_changed_rule,cc_o_c)
