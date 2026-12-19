@@ -168,6 +168,10 @@ struct qcom_slim_ngd_ctrl {
 	void *notifier;
 	struct pdr_handle *pdr;
 	enum qcom_slim_ngd_state state;
+	/* gbos-nabu: ADSP in SSR/PDR down: do not transmit until it restarts */
+	bool in_ssr;
+	/* gbos-nabu: up worker stopped waiting for QMI; new_server re-arms it */
+	bool qmi_wait_gave_up;
 	dma_addr_t rx_phys_base;
 	dma_addr_t tx_phys_base;
 	void *rx_base;
@@ -886,10 +890,13 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 
 	mutex_lock(&ctrl->tx_lock);
 	/*
-	 * gbos-nabu: during ADSP SSR the controller is down; do not transmit
-	 * (previously this could deadlock, see qcom_slim_ngd_ssr_pdr_notify).
+	 * gbos-nabu: do not transmit during ADSP SSR. Checking state == DOWN
+	 * is not enough: controller bring-up starts from DOWN and its first
+	 * message (satellite capability from the master worker) goes through
+	 * here; blocking it left WCD934x without an address and the sound card
+	 * never appeared.
 	 */
-	if (ctrl->state == QCOM_SLIM_NGD_CTRL_DOWN) {
+	if (READ_ONCE(ctrl->in_ssr)) {
 		mutex_unlock(&ctrl->tx_lock);
 		return -ENETDOWN;
 	}
@@ -1394,6 +1401,8 @@ static int qcom_slim_ngd_qmi_new_server(struct qmi_handle *hdl,
 	qmi->svc_info.sq_port = service->port;
 
 	complete(&ctrl->qmi_up);
+	if (xchg(&ctrl->qmi_wait_gave_up, false))
+		schedule_work(&ctrl->ngd_up_work);
 
 	return 0;
 }
@@ -1479,14 +1488,27 @@ static void qcom_slim_ngd_up_worker(struct work_struct *work)
 	 * than 1s; give up permanently prevented the audio card from probing.
 	 * Wait up to 30s.
 	 */
-	if (!wait_for_completion_interruptible_timeout(&ctrl->qmi_up,
-						       msecs_to_jiffies(30 * MSEC_PER_SEC))) {
-		dev_err(ctrl->dev, "QMI wait timeout\n");
-		return;
+	if (wait_for_completion_timeout(&ctrl->qmi_up,
+					msecs_to_jiffies(30 * MSEC_PER_SEC)) == 0) {
+		/*
+		 * gbos-nabu: do not give up permanently: when the service shows
+		 * up, qcom_slim_ngd_qmi_new_server re-arms this worker.
+		 */
+		WRITE_ONCE(ctrl->qmi_wait_gave_up, true);
+		/* service arrived right now: continue; a second run is a no-op */
+		if (!try_wait_for_completion(&ctrl->qmi_up)) {
+			dev_warn(ctrl->dev, "QMI wait timeout: bring-up deferred until service arrives\n");
+			return;
+		}
+		WRITE_ONCE(ctrl->qmi_wait_gave_up, false);
 	}
 
 	mutex_lock(&ctrl->ssr_lock);
-	qcom_slim_ngd_enable(ctrl, true);
+	/* gbos-nabu: worker may run twice (SSR and PDR): only enable if down */
+	if (ctrl->state == QCOM_SLIM_NGD_CTRL_DOWN) {
+		WRITE_ONCE(ctrl->in_ssr, false);
+		qcom_slim_ngd_enable(ctrl, true);
+	}
 	mutex_unlock(&ctrl->ssr_lock);
 }
 
@@ -1506,6 +1528,7 @@ static int qcom_slim_ngd_ssr_pdr_notify(struct qcom_slim_ngd_ctrl *ctrl,
 		 * DOWN and bail out.
 		 */
 		mutex_lock(&ctrl->tx_lock);
+		WRITE_ONCE(ctrl->in_ssr, true);
 		if (ctrl->state != QCOM_SLIM_NGD_CTRL_DOWN) {
 			pm_runtime_get_noresume(ctrl->ctrl.dev);
 			ctrl->state = QCOM_SLIM_NGD_CTRL_DOWN;
