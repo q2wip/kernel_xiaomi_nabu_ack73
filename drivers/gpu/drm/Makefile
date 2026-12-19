@@ -168,6 +168,7 @@ obj-y			+= tests/
 
 obj-$(CONFIG_DRM_MIPI_DBI) += drm_mipi_dbi.o
 obj-$(CONFIG_DRM_MIPI_DSI) += drm_mipi_dsi.o
+obj-$(CONFIG_DRM_MI_NOTIFIER) += drm_notifier.o
 obj-y			+= arm/
 obj-y			+= clients/
 obj-y			+= display/

@@ -42,6 +42,12 @@ config DRM_MIPI_DSI
 	bool
 	depends on DRM
 
+config DRM_MI_NOTIFIER
+	tristate "Xiaomi DRM blank notifier (Xiaomi Pad 5)"
+	help
+	  Chain of panel on/off notifier events used by the nabu NT36523
+	  touchscreen driver.
+
 config DRM_KMS_HELPER
 	tristate
 	depends on DRM
