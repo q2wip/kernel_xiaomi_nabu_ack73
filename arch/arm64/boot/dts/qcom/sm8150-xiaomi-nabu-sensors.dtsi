@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Xiaomi Pad 5 (nabu) SLPI sensors support.
+ *
+ * Based on the mainlinedroid-nabu 7.3.9 version. The SLPI firmware name and
+ * FastRPC remote-heap memory region are kept in sm8150-xiaomi-nabu.dts so
+ * they match the Googlebook userspace firmware layout (slpi.mbn).
+ */
+
+&remoteproc_slpi {
+	glink-edge {
+		fastrpc {
+			qcom,protection-domain = "tms/servreg", "msm/slpi/root_pd";
+
+			compute-cb@1 {
+				dma-coherent;
+			};
+
+			compute-cb@2 {
+				dma-coherent;
+			};
+
+			compute-cb@3 {
+				dma-coherent;
+			};
+		};
+	};
+};
