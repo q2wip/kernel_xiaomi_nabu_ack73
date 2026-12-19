@@ -1091,7 +1091,12 @@ static int geni_i2c_init(struct geni_i2c_dev *gi2c)
 		goto err;
 	}
 
-	if (gi2c->dev_data->no_dma_support) {
+	/*
+	 * gbos-nabu: DMA does not work on the CS35L41 amplifier bus (DSP
+	 * firmware load times out resetting TX_FSM); "gbos,no-dma" forces FIFO.
+	 */
+	if (gi2c->dev_data->no_dma_support ||
+	    device_property_read_bool(gi2c->se.dev, "gbos,no-dma")) {
 		fifo_disable = false;
 		gi2c->no_dma = true;
 	} else {
