@@ -12,6 +12,7 @@
 #include <linux/bitops.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <sound/core.h>
 #include <sound/soc.h>
 #include <sound/soc-dapm.h>
@@ -472,6 +473,37 @@ static struct session_data *get_session_from_id(struct msm_routing_data *data,
  *
  * Return: Will be an negative on error or a zero on success.
  */
+/**
+ * q6routing_stream_close_session() - close the route of one ASM session
+ *
+ * gbos-nabu: q6routing_stream_close() looks the session up by front-end id
+ * only, so with playback and capture open on the same front end it closes
+ * whichever comes first (often the playback COPP), the ADM close fails and the
+ * DSP rejects every later capture until a reboot.
+ *
+ * @stream_id: ASM session id the route was opened with
+ */
+void q6routing_stream_close_session(int stream_id)
+{
+	struct session_data *session;
+	int idx;
+
+	if (!routing_data || stream_id < 1 || stream_id > MAX_SESSIONS)
+		return;
+	session = &routing_data->sessions[stream_id - 1];
+
+	for_each_set_bit(idx, &session->copp_map, MAX_COPPS_PER_PORT) {
+		if (session->copps[idx]) {
+			q6adm_close(routing_data->dev, session->copps[idx]);
+			session->copps[idx] = NULL;
+		}
+	}
+
+	session->fedai_id = -1;
+	session->copp_map = 0;
+}
+EXPORT_SYMBOL_GPL(q6routing_stream_close_session);
+
 void q6routing_stream_close(int fedai_id, int stream_type)
 {
 	struct session_data *session;
@@ -493,6 +525,26 @@ void q6routing_stream_close(int fedai_id, int stream_type)
 }
 EXPORT_SYMBOL_GPL(q6routing_stream_close);
 
+/*
+ * gbos-nabu: each front end has one session_data with a single port_id, written both by its playback mixer
+ * ("QUAT_TDM_RX_0 Audio Mixer MultiMedia1") and by its capture mixer ("MultiMedia1 Mixer SLIMBUS_0_TX"), so
+ * playback and capture can't both be routed on the same front end. Android's HAL opens both on PCM 0: the
+ * capture mixers of front end N keep their port in the session of front end N + capture_session_offset, the
+ * ASM session that q6asm-dai uses for capture (same parameter there).
+ */
+static int capture_session_offset = 1;
+module_param(capture_session_offset, int, 0444);
+MODULE_PARM_DESC(capture_session_offset, "capture mixers of front end N use the session of N + offset");
+
+static int mixer_session(struct snd_kcontrol *kcontrol, int session_id)
+{
+	/* capture mixers are the "MultiMediaN Mixer <TX port>" controls */
+	if (capture_session_offset && !strncmp(kcontrol->id.name, "MultiMedia", 10) &&
+	    session_id + capture_session_offset < MAX_SESSIONS)
+		return session_id + capture_session_offset;
+	return session_id;
+}
+
 static int msm_routing_get_audio_mixer(struct snd_kcontrol *kcontrol,
 				       struct snd_ctl_elem_value *ucontrol)
 {
@@ -502,7 +554,7 @@ static int msm_routing_get_audio_mixer(struct snd_kcontrol *kcontrol,
 	int session_id = mc->shift;
 	struct snd_soc_component *c = snd_soc_dapm_to_component(dapm);
 	struct msm_routing_data *priv = dev_get_drvdata(c->dev);
-	struct session_data *session = &priv->sessions[session_id];
+	struct session_data *session = &priv->sessions[mixer_session(kcontrol, session_id)];
 
 	if (session->port_id == mc->reg)
 		ucontrol->value.integer.value[0] = 1;
@@ -523,7 +575,7 @@ static int msm_routing_put_audio_mixer(struct snd_kcontrol *kcontrol,
 	struct snd_soc_dapm_update *update = NULL;
 	int be_id = mc->reg;
 	int session_id = mc->shift;
-	struct session_data *session = &data->sessions[session_id];
+	struct session_data *session = &data->sessions[mixer_session(kcontrol, session_id)];
 
 	if (ucontrol->value.integer.value[0]) {
 		if (session->port_id == be_id)
