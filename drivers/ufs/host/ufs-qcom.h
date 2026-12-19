@@ -357,6 +357,8 @@ struct ufs_qcom_host {
 
 	struct ufs_host_params host_params;
 	u32 phy_gear;
+	/* gbos-nabu: HS rate the PHY is currently programmed for (PA_HS_MODE_A/B) */
+	u32 phy_rate;
 
 	bool esi_enabled;
 

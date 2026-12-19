@@ -223,7 +223,7 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
 
 	prtd->pcm_count = snd_pcm_lib_period_bytes(substream);
 	/* rate and channels are sent to audio driver */
-	if (prtd->state == Q6ASM_STREAM_RUNNING) {
+	if (prtd->state) {
 		/* clear the previous setup if any  */
 		ret = q6asm_cmd(prtd->audio_client, prtd->stream_id, CMD_CLOSE);
 		if (ret < 0) {
@@ -238,9 +238,7 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
 			return ret;
 		}
 
-		q6routing_stream_close(soc_prtd->dai_link->id,
-					 substream->stream);
-		prtd->state = Q6ASM_STREAM_STOPPED;
+		q6routing_stream_close_session(prtd->session_id);
 	}
 
 	ret = q6asm_map_memory_regions(substream->stream, prtd->audio_client,
@@ -363,6 +361,10 @@ static int q6asm_dai_trigger(struct snd_soc_component *component,
 	return ret;
 }
 
+static int capture_session_offset = 1;
+module_param(capture_session_offset, int, 0644);
+MODULE_PARM_DESC(capture_session_offset, "PCM capture uses the ASM session of front end + N (0 = same as playback)");
+
 static int q6asm_dai_open(struct snd_soc_component *component,
 			  struct snd_pcm_substream *substream)
 {
@@ -376,6 +378,15 @@ static int q6asm_dai_open(struct snd_soc_component *component,
 	int stream_id;
 
 	stream_id = cpu_dai->driver->id;
+	/*
+	 * gbos-nabu: a front end has a single ASM session, so playback and
+	 * capture opened together on it share one audio client and stream id
+	 * (the second open even gets the first one's client back). Android's
+	 * HAL opens both on PCM 0 (MultiMedia1): capture then uses the session
+	 * of the next front end (route it with "MultiMedia2 Mixer ...").
+	 */
+	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE && capture_session_offset)
+		stream_id += capture_session_offset;
 
 	pdata = snd_soc_component_get_drvdata(component);
 	if (!pdata) {
@@ -424,13 +435,13 @@ static int q6asm_dai_open(struct snd_soc_component *component,
 	}
 
 	ret = snd_pcm_hw_constraint_step(runtime, 0,
-		SNDRV_PCM_HW_PARAM_PERIOD_SIZE, 480);
+		SNDRV_PCM_HW_PARAM_PERIOD_BYTES, 32);
 	if (ret < 0) {
 		dev_err(dev, "constraint for period bytes step ret = %d\n",
 								ret);
 	}
 	ret = snd_pcm_hw_constraint_step(runtime, 0,
-		SNDRV_PCM_HW_PARAM_BUFFER_SIZE, 480);
+		SNDRV_PCM_HW_PARAM_BUFFER_BYTES, 32);
 	if (ret < 0) {
 		dev_err(dev, "constraint for buffer bytes step ret = %d\n",
 								ret);
@@ -458,7 +469,6 @@ static int q6asm_dai_close(struct snd_soc_component *component,
 			   struct snd_pcm_substream *substream)
 {
 	struct snd_pcm_runtime *runtime = substream->runtime;
-	struct snd_soc_pcm_runtime *soc_prtd = snd_soc_substream_to_rtd(substream);
 	struct q6asm_dai_rtd *prtd = runtime->private_data;
 
 	if (prtd->audio_client) {
@@ -471,8 +481,8 @@ static int q6asm_dai_close(struct snd_soc_component *component,
 		q6asm_audio_client_free(prtd->audio_client);
 		prtd->audio_client = NULL;
 	}
-	q6routing_stream_close(soc_prtd->dai_link->id,
-						substream->stream);
+	if (prtd->session_id)
+		q6routing_stream_close_session(prtd->session_id);
 	kfree(prtd);
 	return 0;
 }
