@@ -1216,4 +1216,11 @@ config BATTERY_QCOM_FG
 	  adds support for battery fuel gauging and state of charge of
 	  battery connected to the fuel gauge.
 
+config CHARGER_IDTP9418
+	tristate "idtp9418 Wireless Power Charger driver"
+	depends on I2C
+	select REGMAP_I2C
+	help
+	  Reverse wireless charging of the Xiaomi Pad 5 stylus.
+
 endif # POWER_SUPPLY
