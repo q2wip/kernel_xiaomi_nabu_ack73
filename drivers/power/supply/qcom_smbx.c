@@ -195,6 +195,13 @@ enum smb_generation {
 
 /* pmi8998 registers represent current in increments of 1/40th of an amp */
 #define CURRENT_SCALE_FACTOR				25000
+/*
+ * gbos-nabu: SMB5 (PM8150B) usa passi di 50 mA per ICL/FCC e FV = 3,6 V + 10 mV/passo
+ * (qpnp-smb5.c, smb5_pm8150b_params); SMB2 (PMI8998) 25 mA e 3,4875 V + 7,5 mV.
+ * Il driver upstream usava la scala SMB2 anche per SMB5: FV ~4,9 V e correnti doppie.
+ */
+#define SMB5_CURRENT_SCALE_FACTOR			50000
+#define SMB_CURRENT_STEP(chip) ((chip)->gen == SMB5 ? SMB5_CURRENT_SCALE_FACTOR : CURRENT_SCALE_FACTOR)
 /* clang-format on */
 
 enum charger_status {
@@ -410,7 +417,7 @@ static inline int smb_get_current_limit(struct smb_chip *chip,
 	int rc = regmap_read(chip->regmap, chip->base + ICL_STATUS(chip), val);
 
 	if (rc >= 0)
-		*val *= CURRENT_SCALE_FACTOR;
+		*val *= SMB_CURRENT_STEP(chip);
 	return rc;
 }
 
@@ -423,7 +430,7 @@ static int smb_set_current_limit(struct smb_chip *chip, unsigned int val)
 			"Can't set current limit higher than 4800000uA");
 		return -EINVAL;
 	}
-	val_raw = val / CURRENT_SCALE_FACTOR;
+	val_raw = val / SMB_CURRENT_STEP(chip);
 
 	return regmap_write(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG,
 			    val_raw);
@@ -797,7 +804,7 @@ static const struct smb_init_register smb5_init_seq[] = {
 	 */
 	{ .addr = FAST_CHARGE_CURRENT_CFG,
 	  .mask = FAST_CHARGE_CURRENT_SETTING_MASK,
-	  .val = 1950000 / CURRENT_SCALE_FACTOR },
+	  .val = 1950000 / SMB5_CURRENT_SCALE_FACTOR },
 };
 
 /* Init sequence derived from vendor downstream driver */
@@ -1042,7 +1049,10 @@ static int smb_probe(struct platform_device *pdev)
 		return dev_err_probe(chip->dev, rc,
 				     "Failed to init status change work\n");
 
-	rc = (chip->batt_info->voltage_max_design_uv - 3487500) / 7500 + 1;
+	if (chip->gen == SMB5)
+		rc = (chip->batt_info->voltage_max_design_uv - 3600000) / 10000;
+	else
+		rc = (chip->batt_info->voltage_max_design_uv - 3487500) / 7500 + 1;
 	rc = regmap_update_bits(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG,
 				FLOAT_VOLTAGE_SETTING_MASK, rc);
 	if (rc < 0)
@@ -1082,7 +1092,7 @@ static int smb_probe(struct platform_device *pdev)
 	 * reporting.
 	 */
 	rc = regmap_write(chip->regmap, chip->base + FAST_CHARGE_CURRENT_CFG,
-			  1950000 / CURRENT_SCALE_FACTOR);
+			  1950000 / SMB_CURRENT_STEP(chip));
 	if (rc < 0)
 		return dev_err_probe(chip->dev, rc,
 				     "Couldn't write fast charge current cfg");
