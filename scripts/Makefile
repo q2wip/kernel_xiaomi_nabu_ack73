@@ -61,7 +61,8 @@ targets += module.lds
 
 subdir-$(CONFIG_GCC_PLUGINS) += gcc-plugins
 subdir-$(CONFIG_GENKSYMS) += genksyms
-subdir-$(CONFIG_GENDWARFKSYMS) += gendwarfksyms
+# With ThinLTO+gendwarfksyms we still use genksyms for LTO C/asm objects.
+subdir-$(CONFIG_GENDWARFKSYMS) += genksyms gendwarfksyms
 subdir-$(CONFIG_SECURITY_SELINUX) += selinux
 subdir-$(CONFIG_SECURITY_IPE) += ipe
 
