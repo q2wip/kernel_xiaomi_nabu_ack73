@@ -26,6 +26,7 @@
 #define __MSM_DRM_H__
 
 #include "drm.h"
+#include "sde_drm.h"
 
 #if defined(__cplusplus)
 extern "C" {
@@ -574,6 +575,72 @@ struct drm_msm_perfcntr_config {
  * Legacy QTI display UAPI compat definitions used by the crDroid A17
  * hardware/qcom-caf/sm8150/display userspace. Not used by the 7.3 kernel.
  */
+
+#define HDR_PRIMARIES_COUNT   3
+#define HDR_EOTF_SDR_LUM_RANGE	0x0
+#define HDR_EOTF_HDR_LUM_RANGE	0x1
+#define HDR_EOTF_SMTPE_ST2084	0x2
+#define HDR_EOTF_HLG		0x3
+
+#define DRM_MSM_EXT_HDR_METADATA
+struct drm_msm_ext_hdr_metadata {
+	__u32 hdr_state;
+	__u32 eotf;
+	__u32 hdr_supported;
+	__u32 display_primaries_x[HDR_PRIMARIES_COUNT];
+	__u32 display_primaries_y[HDR_PRIMARIES_COUNT];
+	__u32 white_point_x;
+	__u32 white_point_y;
+	__u32 max_luminance;
+	__u32 min_luminance;
+	__u32 max_content_light_level;
+	__u32 max_average_light_level;
+};
+
+struct drm_msm_event_req {
+	__u32 object_id;
+	__u32 object_type;
+	__u32 event;
+	__u64 client_context;
+	__u32 index;
+};
+
+struct drm_msm_event_resp {
+	struct drm_event base;
+	struct drm_msm_event_req info;
+	__u8 data[];
+};
+
+struct drm_msm_power_ctrl {
+	__u32 enable;
+	__u32 flags;
+};
+
+#define DRM_SDE_WB_CONFIG		0x40
+#define DRM_MSM_REGISTER_EVENT		0x41
+#define DRM_MSM_DEREGISTER_EVENT	0x42
+#define DRM_MSM_RMFB2			0x43
+#define DRM_MSM_POWER_CTRL		0x44
+
+#define DRM_EVENT_HISTOGRAM		0x80000000
+#define DRM_EVENT_AD_BACKLIGHT		0x80000001
+#define DRM_EVENT_CRTC_POWER		0x80000002
+#define DRM_EVENT_SYS_BACKLIGHT		0x80000003
+#define DRM_EVENT_SDE_POWER		0x80000004
+#define DRM_EVENT_IDLE_NOTIFY		0x80000005
+#define DRM_EVENT_PANEL_DEAD		0x80000006
+#define DRM_EVENT_SDE_HW_RECOVERY	0X80000007
+
+#define DRM_IOCTL_SDE_WB_CONFIG \
+	DRM_IOW((DRM_COMMAND_BASE + DRM_SDE_WB_CONFIG), struct sde_drm_wb_cfg)
+#define DRM_IOCTL_MSM_REGISTER_EVENT   DRM_IOW((DRM_COMMAND_BASE + \
+			DRM_MSM_REGISTER_EVENT), struct drm_msm_event_req)
+#define DRM_IOCTL_MSM_DEREGISTER_EVENT DRM_IOW((DRM_COMMAND_BASE + \
+			DRM_MSM_DEREGISTER_EVENT), struct drm_msm_event_req)
+#define DRM_IOCTL_MSM_RMFB2 DRM_IOW((DRM_COMMAND_BASE + \
+			DRM_MSM_RMFB2), unsigned int)
+#define DRM_IOCTL_MSM_POWER_CTRL DRM_IOW((DRM_COMMAND_BASE + \
+			DRM_MSM_POWER_CTRL), struct drm_msm_power_ctrl)
 #define DRM_MSM_EXT_HDR_PROPERTIES
 struct drm_msm_ext_hdr_properties {
 	__u8 hdr_metadata_type_one;
