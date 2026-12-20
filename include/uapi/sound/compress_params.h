@@ -472,4 +472,44 @@ struct snd_codec {
 	__u32 reserved[2];
 } __attribute__((packed, aligned(4)));
 
+
+/* Legacy QTI compressed-audio userspace compat definitions (crDroid A17). */
+#ifndef COMPRESSED_TIMESTAMP_FLAG
+#define COMPRESSED_TIMESTAMP_FLAG 0x0001
+#endif
+#ifndef COMPRESSED_PERF_MODE_FLAG
+#define COMPRESSED_PERF_MODE_FLAG 0x0002
+#endif
+#ifndef SND_AUDIOCODEC_MP2
+#define SND_AUDIOCODEC_MP2            ((__u32) 0x00000013)
+#endif
+#ifndef SND_AUDIOCODEC_AC3
+#define SND_AUDIOCODEC_AC3            ((__u32) 0x00000015)
+#endif
+#ifndef SND_AUDIOCODEC_WMA_PRO
+#define SND_AUDIOCODEC_WMA_PRO        ((__u32) 0x00000017)
+#endif
+#ifndef SND_AUDIOCODEC_DTS
+#define SND_AUDIOCODEC_DTS            ((__u32) 0x00000018)
+#endif
+#ifndef SND_AUDIOCODEC_EAC3
+#define SND_AUDIOCODEC_EAC3           ((__u32) 0x00000019)
+#endif
+#ifndef SND_AUDIOCODEC_DSD
+#define SND_AUDIOCODEC_DSD            ((__u32) 0x00000022)
+#endif
+#ifndef SND_AUDIOCODEC_APTX
+#define SND_AUDIOCODEC_APTX           ((__u32) 0x00000023)
+#endif
+#ifndef SND_AUDIOCODEC_TRUEHD
+#define SND_AUDIOCODEC_TRUEHD         ((__u32) 0x00000024)
+#endif
+struct snd_codec_metadata {
+	__u32 length;
+	__u32 offset;
+	__u64 timestamp;
+	__u32 flags;
+	__u32 reserved[3];
+};
+
 #endif
