@@ -570,6 +570,28 @@ struct drm_msm_perfcntr_config {
 #define DRM_IOCTL_MSM_VM_BIND          DRM_IOWR(DRM_COMMAND_BASE + DRM_MSM_VM_BIND, struct drm_msm_vm_bind)
 #define DRM_IOCTL_MSM_PERFCNTR_CONFIG  DRM_IOW (DRM_COMMAND_BASE + DRM_MSM_PERFCNTR_CONFIG, struct drm_msm_perfcntr_config)
 
+/*
+ * Legacy QTI display UAPI compat definitions used by the crDroid A17
+ * hardware/qcom-caf/sm8150/display userspace. Not used by the 7.3 kernel.
+ */
+#define DRM_MSM_EXT_HDR_PROPERTIES
+struct drm_msm_ext_hdr_properties {
+	__u8 hdr_metadata_type_one;
+	__u32 hdr_supported;
+	__u32 hdr_eotf;
+	__u32 hdr_max_luminance;
+	__u32 hdr_avg_luminance;
+	__u32 hdr_min_luminance;
+};
+
+#define DISPLAY_PRIMARIES_MAX 8
+struct drm_panel_hdr_properties {
+	__u32 hdr_enabled;
+	__u32 display_primaries[DISPLAY_PRIMARIES_MAX];
+	__u32 peak_brightness;
+	__u32 blackness_level;
+};
+
 #if defined(__cplusplus)
 }
 #endif
