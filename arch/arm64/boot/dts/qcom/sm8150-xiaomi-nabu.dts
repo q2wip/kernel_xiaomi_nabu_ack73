@@ -48,6 +48,16 @@
 			compatible = "android,firmware";
 			boot_devices = "soc@0/1d84000.ufshc";
 
+			/*
+			 * Android first-stage init reads vbmeta/parts to bring up the
+			 * top-level vbmeta, boot and dtbo block devices before AVB.
+			 * Keep the stock 4.14 partition list for the A/B crDroid layout.
+			 */
+			vbmeta {
+				compatible = "android,vbmeta";
+				parts = "vbmeta,boot,system,vendor,dtbo";
+			};
+
 			fstab {
 				compatible = "android,fstab";
 
