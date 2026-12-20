@@ -2921,4 +2921,18 @@ struct v4l2_remove_buffers {
 #define V4L2_PIX_FMT_SDE_Y_CBCR_H2V2_P010_VENUS \
 	v4l2_fourcc('Q', 'P', '1', '0') /* Y/CbCr 4:2:0 P10 Venus*/
 
+/* Legacy QTI UBWC pixel formats referenced by QTI SDE/display userspace. */
+#ifndef V4L2_PIX_FMT_RGBA8888_UBWC
+#define V4L2_PIX_FMT_RGBA8888_UBWC   v4l2_fourcc('Q', 'R', 'G', 'B')
+#endif
+#ifndef V4L2_PIX_FMT_NV12_UBWC
+#define V4L2_PIX_FMT_NV12_UBWC        v4l2_fourcc('Q', '1', '2', '8')
+#endif
+#ifndef V4L2_PIX_FMT_NV12_TP10_UBWC
+#define V4L2_PIX_FMT_NV12_TP10_UBWC   v4l2_fourcc('Q', '1', '2', 'A')
+#endif
+#ifndef V4L2_PIX_FMT_NV12_P010_UBWC
+#define V4L2_PIX_FMT_NV12_P010_UBWC   v4l2_fourcc('Q', '1', '2', 'B')
+#endif
+
 #endif /* _UAPI__LINUX_VIDEODEV2_H */

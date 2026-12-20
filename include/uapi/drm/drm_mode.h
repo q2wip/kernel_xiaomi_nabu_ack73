@@ -1617,4 +1617,12 @@ struct drm_mode_closefb {
 }
 #endif
 
+/* Legacy QTI panel mode flags used by crDroid A17 QTI display userspace. */
+#ifndef DRM_MODE_FLAG_VID_MODE_PANEL
+#define DRM_MODE_FLAG_VID_MODE_PANEL		(1<<29)
+#endif
+#ifndef DRM_MODE_FLAG_CMD_MODE_PANEL
+#define DRM_MODE_FLAG_CMD_MODE_PANEL		(1<<30)
+#endif
+
 #endif
