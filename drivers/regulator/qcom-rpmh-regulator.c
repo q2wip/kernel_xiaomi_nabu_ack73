@@ -254,7 +254,7 @@ static int rpmh_regulator_vrm_set_voltage_sel(struct regulator_dev *rdev,
 					selector > vreg->voltage_selector);
 }
 
-static int _rpmh_regulator_vrm_get_voltage(struct regulator_dev *rdev, int *uV)
+static int __maybe_unused _rpmh_regulator_vrm_get_voltage(struct regulator_dev *rdev, int *uV)
 {
 	struct rpmh_vreg *vreg = rdev_get_drvdata(rdev);
 	struct tcs_cmd cmd = {
@@ -274,15 +274,13 @@ static int _rpmh_regulator_vrm_get_voltage(struct regulator_dev *rdev, int *uV)
 static int rpmh_regulator_vrm_get_voltage_sel(struct regulator_dev *rdev)
 {
 	struct rpmh_vreg *vreg = rdev_get_drvdata(rdev);
-	int ret, uV = 0;
 
-	if (vreg->voltage_selector < 0) {
-		ret = _rpmh_regulator_vrm_get_voltage(rdev, &uV);
-		if (!ret && uV != 0)
-			vreg->voltage_selector = regulator_map_voltage_linear_range(rdev,
-							uV, INT_MAX);
-	}
-
+	/*
+	 * Keep the pre-7.3 cached selector behavior. 7.3 added a synchronous
+	 * rpmh_read() here which deadlocks probe on SM8150 because apps_rsc has
+	 * only two ACTIVE TCS slots and the read path can wait forever in
+	 * rpmh_rsc_send_data().
+	 */
 	return vreg->voltage_selector;
 }
 
@@ -587,7 +585,7 @@ static int rpmh_regulator_init_vreg(struct rpmh_vreg *vreg, struct device *dev,
 	return 0;
 }
 
-static int rpmh_regulator_determine_initial_mode(struct rpmh_vreg *vreg)
+static int __maybe_unused rpmh_regulator_determine_initial_mode(struct rpmh_vreg *vreg)
 {
 	struct tcs_cmd cmd = {
 		.addr = vreg->addr + RPMH_REGULATOR_REG_ENABLE,
@@ -1958,10 +1956,12 @@ static int rpmh_regulator_probe(struct platform_device *pdev)
 		if (ret < 0)
 			return ret;
 
-		ret = rpmh_regulator_determine_initial_mode(vreg);
-		if (ret < 0)
-			dev_err(dev, "failed to read initial mode for %s\n",
-					vreg->rdesc.name);
+		/*
+		 * Do not issue rpmh_read() during probe: the initial mode read
+		 * can block forever on apps_rsc ACTIVE TCS on SM8150. Keep the
+		 * default cached mode and let consumers vote as needed.
+		 */
+		(void)vreg;
 
 	}
 
