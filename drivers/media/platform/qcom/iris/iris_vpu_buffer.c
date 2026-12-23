@@ -726,7 +726,7 @@ static u32 iris_vpu_dec_bin_size(struct iris_inst *inst)
 
 static u32 iris_vpu_dec_comv_size(struct iris_inst *inst)
 {
-	u32 num_comv = VIDEO_MAX_FRAME;
+	u32 num_comv = 18;
 	struct v4l2_format *f = inst->fmt_src;
 	u32 height = f->fmt.pix_mp.height;
 	u32 width = f->fmt.pix_mp.width;
@@ -2225,7 +2225,7 @@ static inline int iris_vpu_dpb_count(struct iris_inst *inst)
 
 	if (iris_split_mode_enabled(inst)) {
 		if (!inst->fw_min_count && inst->core->iris_platform_data->legacy_vpu5)
-			return VIDEO_MAX_FRAME;
+			return 18;
 		return inst->fw_min_count ?
 			inst->fw_min_count : inst->buffers[BUF_OUTPUT].min_count;
 	}

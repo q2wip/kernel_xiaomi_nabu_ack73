@@ -234,9 +234,9 @@ int iris_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
 		}
 	} else {
 		if (inst->state == IRIS_INST_STREAMING) {
-			ret = iris_queue_deferred_buffers(inst, BUF_INPUT);
+			ret = iris_queue_deferred_buffers(inst, BUF_OUTPUT);
 			if (!ret)
-				ret = iris_queue_deferred_buffers(inst, BUF_OUTPUT);
+				ret = iris_queue_deferred_buffers(inst, BUF_INPUT);
 		}
 	}
 

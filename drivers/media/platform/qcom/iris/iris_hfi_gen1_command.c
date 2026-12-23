@@ -1112,8 +1112,8 @@ static int iris_hfi_gen1_set_num_bufs(struct iris_inst *inst, u32 plane)
 	int ret;
 
 	buf_count.type = HFI_BUFFER_INPUT;
-	buf_count.count_actual = VIDEO_MAX_FRAME;
-	buf_count.count_min_host = VIDEO_MAX_FRAME;
+	buf_count.count_actual = 18;
+	buf_count.count_min_host = 18;
 
 	ret = hfi_gen1_set_property(inst, ptype, &buf_count, sizeof(buf_count));
 	if (ret)
@@ -1122,29 +1122,29 @@ static int iris_hfi_gen1_set_num_bufs(struct iris_inst *inst, u32 plane)
 	if (inst->domain == DECODER) {
 		if (iris_split_mode_enabled(inst)) {
 			buf_count.type = HFI_BUFFER_OUTPUT;
-			buf_count.count_actual = VIDEO_MAX_FRAME;
-			buf_count.count_min_host = VIDEO_MAX_FRAME;
+			buf_count.count_actual = 18;
+			buf_count.count_min_host = 18;
 
 			ret = hfi_gen1_set_property(inst, ptype, &buf_count, sizeof(buf_count));
 			if (ret)
 				return ret;
 
 			buf_count.type = HFI_BUFFER_OUTPUT2;
-			buf_count.count_actual = VIDEO_MAX_FRAME;
-			buf_count.count_min_host = VIDEO_MAX_FRAME;
+			buf_count.count_actual = 18;
+			buf_count.count_min_host = 18;
 
 			ret = hfi_gen1_set_property(inst, ptype, &buf_count, sizeof(buf_count));
 		} else {
 			buf_count.type = HFI_BUFFER_OUTPUT;
-			buf_count.count_actual = VIDEO_MAX_FRAME;
-			buf_count.count_min_host = VIDEO_MAX_FRAME;
+			buf_count.count_actual = 18;
+			buf_count.count_min_host = 18;
 
 			ret = hfi_gen1_set_property(inst, ptype, &buf_count, sizeof(buf_count));
 		}
 	} else {
 		buf_count.type = HFI_BUFFER_OUTPUT;
-		buf_count.count_actual = VIDEO_MAX_FRAME;
-		buf_count.count_min_host = VIDEO_MAX_FRAME;
+		buf_count.count_actual = 18;
+		buf_count.count_min_host = 18;
 
 		ret = hfi_gen1_set_property(inst, ptype, &buf_count, sizeof(buf_count));
 	}
@@ -1299,7 +1299,7 @@ static int iris_hfi_gen1_set_first_capture_config(struct iris_inst *inst)
 	inst->capture_format_changed = false;
 
 	dpb_count = iris_vpu_buf_count(inst, BUF_DPB);
-	output2_count = vb2_get_num_buffers(dst_q);
+	output2_count = inst->fw_min_count ? vb2_get_num_buffers(dst_q) : 18;
 
 	if (!dpb_count || !output2_count) {
 		dev_err(inst->core->dev,
@@ -1308,19 +1308,20 @@ static int iris_hfi_gen1_set_first_capture_config(struct iris_inst *inst)
 		return -EINVAL;
 	}
 
+	frame.buffer_type = HFI_BUFFER_OUTPUT2;
+	frame.width = inst->fmt_src->fmt.pix_mp.width;
+	frame.height = inst->fmt_src->fmt.pix_mp.height;
+
 	/*
-	 * SM8150 refreshes sequence-dependent requirements immediately before
-	 * applying the capture sizes/counts and issuing SESSION_CONTINUE.
+	 * Program the new OUTPUT2 frame size before refreshing firmware buffer
+	 * requirements so VIDEO.IR.1.2 updates the requirement cached by
+	 * h264Dec_Continue() for the new resolution.
 	 */
-	ret = iris_hfi_gen1_get_buffer_requirements(inst);
+	ret = hfi_gen1_set_property(inst, frame_ptype, &frame, sizeof(frame));
 	if (ret)
 		return ret;
 
-	frame.buffer_type = HFI_BUFFER_OUTPUT2;
-	frame.width = inst->fmt_dst->fmt.pix_mp.width;
-	frame.height = inst->fmt_dst->fmt.pix_mp.height;
-
-	ret = hfi_gen1_set_property(inst, frame_ptype, &frame, sizeof(frame));
+	ret = iris_hfi_gen1_get_buffer_requirements(inst);
 	if (ret)
 		return ret;
 
