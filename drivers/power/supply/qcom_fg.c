@@ -857,6 +857,7 @@ static enum power_supply_property qcom_fg_props[] = {
 	POWER_SUPPLY_PROP_STATUS,
 	POWER_SUPPLY_PROP_TECHNOLOGY,
 	POWER_SUPPLY_PROP_CAPACITY,
+	POWER_SUPPLY_PROP_CHARGE_COUNTER,
 	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 	POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN,
@@ -921,6 +922,18 @@ static int qcom_fg_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CAPACITY:
 		ret = chip->ops->get_capacity(chip, &val->intval);
 		break;
+	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
+		if (!chip->batt_info) {
+			val->intval = 0;
+			break;
+		}
+		ret = chip->ops->get_capacity(chip, &val->intval);
+		if (ret)
+			break;
+		val->intval = div_s64((s64)val->intval *
+				      chip->batt_info->charge_full_design_uah,
+				      100);
+		break;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		ret = chip->ops->get_current(chip, &val->intval);
 		break;
@@ -957,7 +970,8 @@ static int qcom_fg_get_property(struct power_supply *psy,
 }
 
 static const struct power_supply_desc batt_psy_desc = {
-	.name = "qcom-battery",
+	/* Android health HAL / batterysecret expect power_supply/battery. */
+	.name = "battery",
 	.type = POWER_SUPPLY_TYPE_BATTERY,
 	.properties = qcom_fg_props,
 	.num_properties = ARRAY_SIZE(qcom_fg_props),
@@ -1111,8 +1125,8 @@ static int qcom_fg_notifier_call(struct notifier_block *nb,
 				POWER_SUPPLY_PROP_STATUS, &propval);
 		if (ret)
 			chip->status = POWER_SUPPLY_STATUS_UNKNOWN;
-
-		chip->status = propval.intval;
+		else
+			chip->status = propval.intval;
 
 		power_supply_changed(chip->batt_psy);
 
@@ -1314,6 +1328,13 @@ static int qcom_fg_probe(struct platform_device *pdev)
 	}
 
 	if (chip->chg_psy) {
+		union power_supply_propval propval;
+
+		ret = power_supply_get_property(chip->chg_psy,
+				POWER_SUPPLY_PROP_STATUS, &propval);
+		if (!ret)
+			chip->status = propval.intval;
+
 		INIT_DELAYED_WORK(&chip->status_changed_work,
 			qcom_fg_status_changed_worker);
 
