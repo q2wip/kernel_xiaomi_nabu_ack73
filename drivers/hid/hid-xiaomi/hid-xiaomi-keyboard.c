@@ -151,7 +151,15 @@ static void xiaomi_remove(struct hid_device *hdev)
 
 static const struct hid_device_id xiaomi_keyboard[] = {
 	{
-		HID_USB_DEVICE(USB_VENDOR_ID_NANO_IC, 0x3FFC),
+		/*
+		 * Match only the generic HID group (keyboard, mouse
+		 * and vendor interfaces).  The precision touchpad
+		 * interface is scanned as HID_GROUP_MULTITOUCH and must
+		 * stay bound to hid-multitouch; a bare HID_USB_DEVICE()
+		 * would also claim it.
+		 */
+		HID_DEVICE(BUS_USB, HID_GROUP_GENERIC,
+			   USB_VENDOR_ID_NANO_IC, 0x3FFC),
 	},
 	{}
 };

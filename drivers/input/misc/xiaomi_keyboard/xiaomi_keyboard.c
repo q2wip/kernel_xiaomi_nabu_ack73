@@ -10,6 +10,7 @@
 #include <linux/pinctrl/consumer.h>
 #include <linux/pm.h>
 #include <linux/pm_runtime.h>
+#include <linux/pm_wakeup.h>
 #include <linux/of.h>
 #include <linux/slab.h>
 #include <linux/device.h>
@@ -606,6 +607,14 @@ static int xiaomi_keyboard_probe(struct platform_device *pdev)
 		goto err_free_mdata;
 	}
 
+	/*
+	 * usb_2_hsphy's default pinctrl state powers the cover at boot and
+	 * usbhid enumerates it before modules.load runs.  Keep vdd/rst low
+	 * for at least 20 ms so the USB host observes the disconnect and
+	 * re-enumerates the HID interfaces with hid-xiaomi-keyboard loaded.
+	 */
+	msleep(20);
+
 	mdata->powered_on = false;
 	mdata->is_in_suspend = false;
 	mdata->lid_is_closed = false;
@@ -635,6 +644,10 @@ static int xiaomi_keyboard_probe(struct platform_device *pdev)
 		goto err_drm_unreg;
 	}
 
+	ret = device_init_wakeup(&pdev->dev, true);
+	if (ret)
+		MI_KB_ERR("device_init_wakeup failed. ret=%d\n", ret);
+
 	/*
 	 * Apply the initial power state now, so the keyboard MCU is up and
 	 * enumerated well before the first system suspend. Otherwise it powers
@@ -661,6 +674,7 @@ err_free_mdata:
 
 static void xiaomi_keyboard_remove(struct platform_device *pdev)
 {
+	device_init_wakeup(&pdev->dev, false);
 	input_unregister_handler(&xiaomi_kb_lid_handler);
 	xiaomi_kb_lid_handler.private = NULL;
 	mi_drm_unregister_client(&mdata->drm_notif);

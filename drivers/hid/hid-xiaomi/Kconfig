@@ -1,11 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
-config HID_XIAOMI
-	tristate "Xiaomi HID support"
-	help
-	  Generic HID support for Xiaomi devices. This is selected by the
-	  Xiaomi keyboard/mouse drivers below.
-
 config XIAOMI_KEYBOARD
 	tristate "Xiaomi Keyboard cover support (HID)"
 	depends on GPIOLIB
