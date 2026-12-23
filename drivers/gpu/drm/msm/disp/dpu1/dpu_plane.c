@@ -1585,7 +1585,33 @@ static void dpu_plane_sspp_atomic_update(struct drm_plane *plane,
 	}
 }
 
-static void _dpu_plane_atomic_disable(struct drm_plane *plane)
+/* A later disable must not clear a new owner's multirect programming. */
+static bool dpu_sspp_reassigned(struct drm_atomic_commit *commit,
+				struct drm_plane *old_plane,
+				struct dpu_hw_sspp *sspp)
+{
+	struct drm_plane_state *state;
+	struct drm_plane *plane;
+	int i, j;
+
+	for_each_new_plane_in_state(commit, plane, state, i) {
+		struct dpu_plane_state *ps;
+
+		if (!state->visible || plane->funcs != old_plane->funcs)
+			continue;
+
+		ps = to_dpu_plane_state(state);
+		for (j = 0; j < PIPES_PER_PLANE; j++)
+			if (ps->pipe[j].sspp == sspp &&
+			    drm_rect_width(&ps->pipe_cfg[j].src_rect))
+				return true;
+	}
+
+	return false;
+}
+
+static void _dpu_plane_atomic_disable(struct drm_plane *plane,
+				      struct drm_atomic_commit *commit)
 {
 	struct drm_plane_state *state = plane->state;
 	struct dpu_plane_state *pstate = to_dpu_plane_state(state);
@@ -1609,7 +1635,8 @@ static void _dpu_plane_atomic_disable(struct drm_plane *plane)
 		 */
 		pipe->multirect_index = DPU_SSPP_RECT_SOLO;
 		pipe->multirect_mode = DPU_SSPP_MULTIRECT_NONE;
-		if (pipe->sspp->ops.setup_multirect)
+		if (pipe->sspp->ops.setup_multirect &&
+		    !dpu_sspp_reassigned(commit, plane, pipe->sspp))
 			pipe->sspp->ops.setup_multirect(pipe);
 	}
 
@@ -1628,7 +1655,7 @@ static void dpu_plane_atomic_update(struct drm_plane *plane,
 	DPU_DEBUG_PLANE(pdpu, "\n");
 
 	if (!new_state->visible) {
-		_dpu_plane_atomic_disable(plane);
+		_dpu_plane_atomic_disable(plane, state);
 	} else {
 		dpu_plane_sspp_atomic_update(plane, new_state);
 	}
