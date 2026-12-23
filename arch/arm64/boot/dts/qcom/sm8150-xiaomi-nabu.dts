@@ -1573,3 +1573,116 @@
 &crypto {
 	status = "disabled";
 };
+
+/*
+ * BCL PMIC5 battery current limit (lvl0/lvl1/lvl2) and BCL SOC low-battery
+ * zones.  The mainline thermal core is high-trip only, so:
+ *  - lvl trips use temperature=1/hysteresis=0 (get_temp returns the BCL
+ *    IRQ_STATUS bit, 0 when inactive);
+ *  - the soc zone reports battery depletion (100 - capacity) and trips at
+ *    90, i.e. 10% remaining charge.
+ * Cooling devices use the existing SM8150 cpufreq cooling phandles (cpu4/7
+ * are the cluster heads that match the registered cpufreq cooling devices)
+ * and the GPU devfreq cooling device.
+ */
+/ {
+	thermal-zones {
+		pm8150b-bcl-lvl0 {
+			polling-delay-passive = <100>;
+			polling-delay = <0>;
+			thermal-sensors = <&pm8150b_bcl 5>;
+
+			trips {
+				b_bcl_lvl0: b-bcl-lvl0 {
+					temperature = <1>;
+					hysteresis = <0>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				vbat_cpu4 {
+					trip = <&b_bcl_lvl0>;
+					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu5 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+				vbat_gpu0 {
+					trip = <&b_bcl_lvl0>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		pm8150b-bcl-lvl1 {
+			polling-delay-passive = <100>;
+			polling-delay = <0>;
+			thermal-sensors = <&pm8150b_bcl 6>;
+
+			trips {
+				b_bcl_lvl1: b-bcl-lvl1 {
+					temperature = <1>;
+					hysteresis = <0>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				vbat_cpu6 {
+					trip = <&b_bcl_lvl1>;
+					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+				vbat_gpu1 {
+					trip = <&b_bcl_lvl1>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		pm8150b-bcl-lvl2 {
+			polling-delay-passive = <100>;
+			polling-delay = <0>;
+			thermal-sensors = <&pm8150b_bcl 7>;
+
+			trips {
+				b_bcl_lvl2: b-bcl-lvl2 {
+					temperature = <1>;
+					hysteresis = <0>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				vbat_gpu2 {
+					trip = <&b_bcl_lvl2>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		soc {
+			polling-delay-passive = <100>;
+			polling-delay = <0>;
+			thermal-sensors = <&bcl_soc>;
+
+			trips {
+				soc_trip: soc-trip {
+					temperature = <90>;
+					hysteresis = <0>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				soc_cpu4 {
+					trip = <&soc_trip>;
+					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu5 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+	};
+};

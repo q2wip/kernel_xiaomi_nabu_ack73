@@ -55,6 +55,27 @@ config QCOM_SPMI_TEMP_ALARM
 	  real time die temperature if an ADC is present or an estimate of the
 	  temperature based upon the over temperature stage value.
 
+config QCOM_BCL_PMIC5
+	tristate "Qualcomm PMIC5 BCL peripheral thermal monitor"
+	depends on SPMI && THERMAL_OF
+	select REGMAP
+	help
+	  This enables the thermal driver for the battery current limit
+	  (BCL) peripheral found in PMIC5 PMICs such as PM8150B. It
+	  enables the BCL monitoring block, registers the battery current
+	  level/current/voltage sensors with the thermal zone framework and
+	  notifies the thermal core when a battery current threshold is
+	  reached.
+
+config QCOM_BCL_SOC
+	tristate "Qualcomm BCL battery state of charge thermal sensor"
+	depends on THERMAL_OF && POWER_SUPPLY
+	help
+	  This driver registers battery depletion derived from the battery
+	  state of charge as a thermal zone sensor. It can trigger passive
+	  cooling when the remaining battery capacity drops below the
+	  configured trip point.
+
 config QCOM_LMH
 	tristate "Qualcomm Limits Management Hardware"
 	depends on ARCH_QCOM || COMPILE_TEST
