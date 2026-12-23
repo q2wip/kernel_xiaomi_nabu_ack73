@@ -1043,12 +1043,12 @@ static void psy_chg_get_ti_alarm_status(struct work_struct *work)
     }
 
     ln8000_bulk_read_reg(info, LN8000_REG_SYS_STS, val, 4);
-    ln_info("adc_vin=%d(th=%d), adc_iin=%d(th=%d), adc_vbat=%d(th=%d), v_offset=%d\n", 
+    dev_dbg(&info->client->dev, "adc_vin=%d(th=%d), adc_iin=%d(th=%d), adc_vbat=%d(th=%d), v_offset=%d\n",
             info->vbus_uV / 1000, info->vin_ovp_alarm_th / 1000, 
             info->iin_uA / 1000, info->iin_ocp_alarm_th / 1000, 
             info->vbat_uV / 1000, info->vbat_ovp_alarm_th / 1000,
             v_offset / 1000);
-    ln_info("st:0x%x:0x%x:0x%x:0x%x\n", val[0], val[1], val[2], val[3]);
+    dev_dbg(&info->client->dev, "st:0x%x:0x%x:0x%x:0x%x\n", val[0], val[1], val[2], val[3]);
 
     if (info->chg_en)
         schedule_delayed_work(&info->charge_work, msecs_to_jiffies(1000));

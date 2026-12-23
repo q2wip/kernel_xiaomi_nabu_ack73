@@ -855,6 +855,7 @@ static const struct qcom_fg_ops ops_fg_gen4 = {
 
 static enum power_supply_property qcom_fg_props[] = {
 	POWER_SUPPLY_PROP_STATUS,
+	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_TECHNOLOGY,
 	POWER_SUPPLY_PROP_CAPACITY,
 	POWER_SUPPLY_PROP_CHARGE_COUNTER,
@@ -915,6 +916,16 @@ static int qcom_fg_get_property(struct power_supply *psy,
 				val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
 		}
 
+		break;
+	case POWER_SUPPLY_PROP_HEALTH:
+		if (chip->chg_psy) {
+			ret = power_supply_get_property(chip->chg_psy,
+					POWER_SUPPLY_PROP_HEALTH, val);
+			if (!ret)
+				break;
+		}
+		ret = 0;
+		val->intval = POWER_SUPPLY_HEALTH_UNKNOWN;
 		break;
 	case POWER_SUPPLY_PROP_TECHNOLOGY:
 		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
@@ -1121,14 +1132,24 @@ static int qcom_fg_notifier_call(struct notifier_block *nb,
 	int ret;
 
 	if (psy == chip->chg_psy) {
+		int new_status;
+
 		ret = power_supply_get_property(psy,
 				POWER_SUPPLY_PROP_STATUS, &propval);
 		if (ret)
-			chip->status = POWER_SUPPLY_STATUS_UNKNOWN;
+			new_status = POWER_SUPPLY_STATUS_UNKNOWN;
 		else
-			chip->status = propval.intval;
+			new_status = propval.intval;
 
-		power_supply_changed(chip->batt_psy);
+		/*
+		 * Charger property events include noisy input-current/AICL
+		 * updates. Only re-notify the battery supply when the
+		 * derived charging status actually changes.
+		 */
+		if (chip->status != new_status) {
+			chip->status = new_status;
+			power_supply_changed(chip->batt_psy);
+		}
 
 		if (chip->status == POWER_SUPPLY_STATUS_UNKNOWN) {
 			/*

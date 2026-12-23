@@ -247,6 +247,8 @@ struct smb_chip {
 	enum smb_generation gen;
 
 	struct delayed_work status_change_work;
+	struct delayed_work icl_change_work;
+	unsigned int last_icl_ua;
 	int cable_irq;
 	bool wakeup_enabled;
 
@@ -688,11 +690,37 @@ static irqreturn_t smb_handle_usb_plugin(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+#define SMB_ICL_CHANGE_DEBOUNCE_MS	250
+
+static void smb_icl_change_work(struct work_struct *work)
+{
+	struct smb_chip *chip = container_of(work, struct smb_chip,
+					     icl_change_work.work);
+	unsigned int icl_ua;
+	int rc;
+
+	rc = smb_get_current_limit(chip, &icl_ua);
+	if (rc)
+		return;
+
+	if (icl_ua == chip->last_icl_ua)
+		return;
+
+	chip->last_icl_ua = icl_ua;
+	power_supply_changed(chip->chg_psy);
+}
+
 static irqreturn_t smb_handle_usb_icl_change(int irq, void *data)
 {
 	struct smb_chip *chip = data;
 
-	power_supply_changed(chip->chg_psy);
+	/*
+	 * AICL periodically reruns and generates bursts of ICL-change IRQs.
+	 * Coalesce each burst and only report a settled change of the
+	 * effective input current limit.
+	 */
+	mod_delayed_work(system_wq, &chip->icl_change_work,
+			 msecs_to_jiffies(SMB_ICL_CHANGE_DEBOUNCE_MS));
 
 	return IRQ_HANDLED;
 }
@@ -1050,6 +1078,16 @@ static int smb_probe(struct platform_device *pdev)
 	if (rc)
 		return dev_err_probe(chip->dev, rc,
 				     "Failed to init status change work\n");
+
+	rc = devm_delayed_work_autocancel(chip->dev, &chip->icl_change_work,
+					  smb_icl_change_work);
+	if (rc)
+		return dev_err_probe(chip->dev, rc,
+				     "Failed to init ICL change work\n");
+
+	rc = smb_get_current_limit(chip, &chip->last_icl_ua);
+	if (rc)
+		chip->last_icl_ua = 0;
 
 	if (chip->gen == SMB5)
 		rc = (chip->batt_info->voltage_max_design_uv - 3600000) / 10000;
