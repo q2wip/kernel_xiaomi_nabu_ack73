@@ -1443,7 +1443,10 @@ static int qcom_swrm_get_port_config(struct qcom_swrm_ctrl *ctrl)
 
 	ret = of_property_read_u32(np, "qcom,din-ports", &val);
 	if (!ret) { /* only if present */
-		if (val != ctrl->num_din_ports) {
+		if (val == 2 && ctrl->num_din_ports == 6 &&
+		    of_machine_is_compatible("xiaomi,nabu")) {
+			dev_dbg(ctrl->dev, "using two wired DIN ports of six\n");
+		} else if (val != ctrl->num_din_ports) {
 			dev_err(ctrl->dev, "din-ports (%d) mismatch with controller (%d)",
 				val, ctrl->num_din_ports);
 		}

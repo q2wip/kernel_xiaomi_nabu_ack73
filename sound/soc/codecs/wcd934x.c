@@ -202,8 +202,7 @@
 	{"RX INT" #id " SEC MIX", NULL, "RX INT" #id "_1 INTERP"}
 
 #define WCD934X_INTERPOLATOR_MIX2(id)			\
-	{"RX INT" #id " MIX2", NULL, "RX INT" #id " SEC MIX"}, \
-	{"RX INT" #id " MIX2", NULL, "RX INT" #id " MIX2 INP"}
+	{"RX INT" #id " MIX2", NULL, "RX INT" #id " SEC MIX"}
 
 #define WCD934X_SLIM_RX_AIF_PATH(id)	\
 	{"SLIM RX"#id" MUX", "AIF1_PB", "AIF1 PB"},	\
@@ -603,10 +602,6 @@ static const char * const rx_prim_mix_text[] = {
 	"RX3", "RX4", "RX5", "RX6", "RX7"
 };
 
-static const char * const rx_sidetone_mix_text[] = {
-	"ZERO", "SRC0", "SRC1", "SRC_SUM"
-};
-
 static const char * const iir_inp_mux_text[] = {
 	"ZERO", "DEC0", "DEC1", "DEC2", "DEC3", "DEC4", "DEC5", "DEC6",
 	"DEC7", "DEC8", "RX0", "RX1", "RX2", "RX3", "RX4", "RX5", "RX6", "RX7"
@@ -722,31 +717,6 @@ static const char * const cdc_if_tx7_mux_text[] = {
 
 static const char * const cdc_if_tx8_mux_text[] = {
 	"ZERO", "RX_MIX_TX8", "DEC8", "DEC8_192"
-};
-
-static const char * const cdc_if_tx9_mux_text[] = {
-	"ZERO", "DEC7", "DEC7_192"
-};
-
-static const char * const cdc_if_tx10_mux_text[] = {
-	"ZERO", "DEC6", "DEC6_192"
-};
-
-static const char * const cdc_if_tx11_mux_text[] = {
-	"DEC_0_5", "DEC_9_12", "MAD_AUDIO", "MAD_BRDCST"
-};
-
-static const char * const cdc_if_tx11_inp1_mux_text[] = {
-	"ZERO", "DEC0", "DEC1", "DEC2", "DEC3", "DEC4",
-	"DEC5", "RX_MIX_TX5", "DEC9_10", "DEC11_12"
-};
-
-static const char * const cdc_if_tx13_mux_text[] = {
-	"CDC_DEC_5", "MAD_BRDCST"
-};
-
-static const char * const cdc_if_tx13_inp1_mux_text[] = {
-	"ZERO", "DEC5", "DEC5_192"
 };
 
 static const struct soc_enum cf_dec0_enum =
@@ -936,30 +906,6 @@ static const struct soc_enum rx_int8_1_mix_inp1_chain_enum =
 static const struct soc_enum rx_int8_1_mix_inp2_chain_enum =
 	SOC_ENUM_SINGLE(WCD934X_CDC_RX_INP_MUX_RX_INT8_CFG1, 4, 13,
 			rx_prim_mix_text);
-
-static const struct soc_enum rx_int0_mix2_inp_mux_enum =
-	SOC_ENUM_SINGLE(WCD934X_CDC_RX_INP_MUX_SIDETONE_SRC_CFG0, 0, 4,
-			rx_sidetone_mix_text);
-
-static const struct soc_enum rx_int1_mix2_inp_mux_enum =
-	SOC_ENUM_SINGLE(WCD934X_CDC_RX_INP_MUX_SIDETONE_SRC_CFG0, 2, 4,
-			rx_sidetone_mix_text);
-
-static const struct soc_enum rx_int2_mix2_inp_mux_enum =
-	SOC_ENUM_SINGLE(WCD934X_CDC_RX_INP_MUX_SIDETONE_SRC_CFG0, 4, 4,
-			rx_sidetone_mix_text);
-
-static const struct soc_enum rx_int3_mix2_inp_mux_enum =
-	SOC_ENUM_SINGLE(WCD934X_CDC_RX_INP_MUX_SIDETONE_SRC_CFG0, 6, 4,
-			rx_sidetone_mix_text);
-
-static const struct soc_enum rx_int4_mix2_inp_mux_enum =
-	SOC_ENUM_SINGLE(WCD934X_CDC_RX_INP_MUX_SIDETONE_SRC_CFG1, 0, 4,
-			rx_sidetone_mix_text);
-
-static const struct soc_enum rx_int7_mix2_inp_mux_enum =
-	SOC_ENUM_SINGLE(WCD934X_CDC_RX_INP_MUX_SIDETONE_SRC_CFG1, 2, 4,
-			rx_sidetone_mix_text);
 
 static const struct soc_enum iir0_inp0_mux_enum =
 	SOC_ENUM_SINGLE(WCD934X_CDC_SIDETONE_IIR_INP_MUX_IIR0_MIX_CFG0,
@@ -1175,27 +1121,6 @@ static const struct soc_enum cdc_if_tx7_mux_enum =
 static const struct soc_enum cdc_if_tx8_mux_enum =
 	SOC_ENUM_SINGLE(WCD934X_CDC_IF_ROUTER_TX_MUX_CFG2, 0,
 			ARRAY_SIZE(cdc_if_tx8_mux_text), cdc_if_tx8_mux_text);
-static const struct soc_enum cdc_if_tx9_mux_enum =
-	SOC_ENUM_SINGLE(WCD934X_CDC_IF_ROUTER_TX_MUX_CFG2, 2,
-			ARRAY_SIZE(cdc_if_tx9_mux_text), cdc_if_tx9_mux_text);
-static const struct soc_enum cdc_if_tx10_mux_enum =
-	SOC_ENUM_SINGLE(WCD934X_CDC_IF_ROUTER_TX_MUX_CFG2, 4,
-			ARRAY_SIZE(cdc_if_tx10_mux_text), cdc_if_tx10_mux_text);
-static const struct soc_enum cdc_if_tx11_inp1_mux_enum =
-	SOC_ENUM_SINGLE(WCD934X_CDC_IF_ROUTER_TX_MUX_CFG3, 0,
-			ARRAY_SIZE(cdc_if_tx11_inp1_mux_text),
-			cdc_if_tx11_inp1_mux_text);
-static const struct soc_enum cdc_if_tx11_mux_enum =
-	SOC_ENUM_SINGLE(WCD934X_DATA_HUB_SB_TX11_INP_CFG, 0,
-			ARRAY_SIZE(cdc_if_tx11_mux_text), cdc_if_tx11_mux_text);
-static const struct soc_enum cdc_if_tx13_inp1_mux_enum =
-	SOC_ENUM_SINGLE(WCD934X_CDC_IF_ROUTER_TX_MUX_CFG3, 4,
-			ARRAY_SIZE(cdc_if_tx13_inp1_mux_text),
-			cdc_if_tx13_inp1_mux_text);
-static const struct soc_enum cdc_if_tx13_mux_enum =
-	SOC_ENUM_SINGLE(WCD934X_DATA_HUB_SB_TX13_INP_CFG, 0,
-			ARRAY_SIZE(cdc_if_tx13_mux_text), cdc_if_tx13_mux_text);
-
 static const struct wcd_mbhc_field wcd_mbhc_fields[WCD_MBHC_REG_FUNC_MAX] = {
 	WCD_MBHC_FIELD(WCD_MBHC_L_DET_EN, WCD934X_ANA_MBHC_MECH, 0x80),
 	WCD_MBHC_FIELD(WCD_MBHC_GND_DET_EN, WCD934X_ANA_MBHC_MECH, 0x40),
@@ -3510,24 +3435,6 @@ static const struct snd_kcontrol_new rx_int8_1_mix_inp1_mux =
 static const struct snd_kcontrol_new rx_int8_1_mix_inp2_mux =
 	SOC_DAPM_ENUM("RX INT8_1 MIX1 INP2 Mux", rx_int8_1_mix_inp2_chain_enum);
 
-static const struct snd_kcontrol_new rx_int0_mix2_inp_mux =
-	SOC_DAPM_ENUM("RX INT0 MIX2 INP Mux", rx_int0_mix2_inp_mux_enum);
-
-static const struct snd_kcontrol_new rx_int1_mix2_inp_mux =
-	SOC_DAPM_ENUM("RX INT1 MIX2 INP Mux", rx_int1_mix2_inp_mux_enum);
-
-static const struct snd_kcontrol_new rx_int2_mix2_inp_mux =
-	SOC_DAPM_ENUM("RX INT2 MIX2 INP Mux", rx_int2_mix2_inp_mux_enum);
-
-static const struct snd_kcontrol_new rx_int3_mix2_inp_mux =
-	SOC_DAPM_ENUM("RX INT3 MIX2 INP Mux", rx_int3_mix2_inp_mux_enum);
-
-static const struct snd_kcontrol_new rx_int4_mix2_inp_mux =
-	SOC_DAPM_ENUM("RX INT4 MIX2 INP Mux", rx_int4_mix2_inp_mux_enum);
-
-static const struct snd_kcontrol_new rx_int7_mix2_inp_mux =
-	SOC_DAPM_ENUM("RX INT7 MIX2 INP Mux", rx_int7_mix2_inp_mux_enum);
-
 static const struct snd_kcontrol_new iir0_inp0_mux =
 	SOC_DAPM_ENUM("IIR0 INP0 Mux", iir0_inp0_mux_enum);
 static const struct snd_kcontrol_new iir0_inp1_mux =
@@ -3741,19 +3648,6 @@ static const struct snd_kcontrol_new cdc_if_tx7_mux =
 	SOC_DAPM_ENUM("CDC_IF TX7 MUX Mux", cdc_if_tx7_mux_enum);
 static const struct snd_kcontrol_new cdc_if_tx8_mux =
 	SOC_DAPM_ENUM("CDC_IF TX8 MUX Mux", cdc_if_tx8_mux_enum);
-static const struct snd_kcontrol_new cdc_if_tx9_mux =
-	SOC_DAPM_ENUM("CDC_IF TX9 MUX Mux", cdc_if_tx9_mux_enum);
-static const struct snd_kcontrol_new cdc_if_tx10_mux =
-	SOC_DAPM_ENUM("CDC_IF TX10 MUX Mux", cdc_if_tx10_mux_enum);
-static const struct snd_kcontrol_new cdc_if_tx11_mux =
-	SOC_DAPM_ENUM("CDC_IF TX11 MUX Mux", cdc_if_tx11_mux_enum);
-static const struct snd_kcontrol_new cdc_if_tx11_inp1_mux =
-	SOC_DAPM_ENUM("CDC_IF TX11 INP1 MUX Mux", cdc_if_tx11_inp1_mux_enum);
-static const struct snd_kcontrol_new cdc_if_tx13_mux =
-	SOC_DAPM_ENUM("CDC_IF TX13 MUX Mux", cdc_if_tx13_mux_enum);
-static const struct snd_kcontrol_new cdc_if_tx13_inp1_mux =
-	SOC_DAPM_ENUM("CDC_IF TX13 INP1 MUX Mux", cdc_if_tx13_inp1_mux_enum);
-
 static int slim_tx_mixer_get(struct snd_kcontrol *kc,
 			     struct snd_ctl_elem_value *ucontrol)
 {
@@ -5270,24 +5164,6 @@ static const struct snd_soc_dapm_widget wcd934x_dapm_widgets[] = {
 			     NULL, 0, NULL, 0),
 	SND_SOC_DAPM_MIXER_E("RX INT8 CHAIN", SND_SOC_NOPM, 0, 0,
 			     NULL, 0, NULL, 0),
-	SND_SOC_DAPM_MUX_E("RX INT0 MIX2 INP", WCD934X_CDC_RX0_RX_PATH_CFG0, 4,
-			   0,  &rx_int0_mix2_inp_mux, NULL,
-			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
-	SND_SOC_DAPM_MUX_E("RX INT1 MIX2 INP", WCD934X_CDC_RX1_RX_PATH_CFG0, 4,
-			   0, &rx_int1_mix2_inp_mux,  NULL,
-			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
-	SND_SOC_DAPM_MUX_E("RX INT2 MIX2 INP", WCD934X_CDC_RX2_RX_PATH_CFG0, 4,
-			   0, &rx_int2_mix2_inp_mux, NULL,
-			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
-	SND_SOC_DAPM_MUX_E("RX INT3 MIX2 INP", WCD934X_CDC_RX3_RX_PATH_CFG0, 4,
-			   0, &rx_int3_mix2_inp_mux, NULL,
-			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
-	SND_SOC_DAPM_MUX_E("RX INT4 MIX2 INP", WCD934X_CDC_RX4_RX_PATH_CFG0, 4,
-			   0, &rx_int4_mix2_inp_mux, NULL,
-			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
-	SND_SOC_DAPM_MUX_E("RX INT7 MIX2 INP", WCD934X_CDC_RX7_RX_PATH_CFG0, 4,
-			   0, &rx_int7_mix2_inp_mux, NULL,
-			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
 
 	SND_SOC_DAPM_MUX("IIR0 INP0 MUX", SND_SOC_NOPM, 0, 0, &iir0_inp0_mux),
 	SND_SOC_DAPM_MUX("IIR0 INP1 MUX", SND_SOC_NOPM, 0, 0, &iir0_inp1_mux),
@@ -5595,18 +5471,6 @@ static const struct snd_soc_dapm_widget wcd934x_dapm_widgets[] = {
 			 &cdc_if_tx7_mux),
 	SND_SOC_DAPM_MUX("CDC_IF TX8 MUX", SND_SOC_NOPM, WCD934X_TX8, 0,
 			 &cdc_if_tx8_mux),
-	SND_SOC_DAPM_MUX("CDC_IF TX9 MUX", SND_SOC_NOPM, WCD934X_TX9, 0,
-			 &cdc_if_tx9_mux),
-	SND_SOC_DAPM_MUX("CDC_IF TX10 MUX", SND_SOC_NOPM, WCD934X_TX10, 0,
-			 &cdc_if_tx10_mux),
-	SND_SOC_DAPM_MUX("CDC_IF TX11 MUX", SND_SOC_NOPM, WCD934X_TX11, 0,
-			 &cdc_if_tx11_mux),
-	SND_SOC_DAPM_MUX("CDC_IF TX11 INP1 MUX", SND_SOC_NOPM, WCD934X_TX11, 0,
-			 &cdc_if_tx11_inp1_mux),
-	SND_SOC_DAPM_MUX("CDC_IF TX13 MUX", SND_SOC_NOPM, WCD934X_TX13, 0,
-			 &cdc_if_tx13_mux),
-	SND_SOC_DAPM_MUX("CDC_IF TX13 INP1 MUX", SND_SOC_NOPM, WCD934X_TX13, 0,
-			 &cdc_if_tx13_inp1_mux),
 	SND_SOC_DAPM_MIXER("AIF1_CAP Mixer", SND_SOC_NOPM, AIF1_CAP, 0,
 			   aif1_slim_cap_mixer,
 			   ARRAY_SIZE(aif1_slim_cap_mixer)),

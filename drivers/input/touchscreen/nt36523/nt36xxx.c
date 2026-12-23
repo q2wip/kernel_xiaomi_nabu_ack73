@@ -396,7 +396,8 @@ Description:
 return:
 	Executive outcomes. 0---succeed. -1---failed.
 *******************************************************/
-static int32_t nvt_check_fw_reset_state_tries(RST_COMPLETE_STATE check_reset_state, int32_t retry_max)
+static int32_t nvt_check_fw_reset_state_tries(RST_COMPLETE_STATE check_reset_state, int32_t retry_max,
+					      bool quiet)
 {
 	uint8_t buf[8] = { 0 };
 	int32_t ret = 0;
@@ -419,8 +420,9 @@ static int32_t nvt_check_fw_reset_state_tries(RST_COMPLETE_STATE check_reset_sta
 
 		retry++;
 		if (unlikely(retry > retry_max)) {
-			NVT_ERR("error, retry=%d, buf[1]=0x%02X, 0x%02X, 0x%02X, 0x%02X, 0x%02X\n",
-				retry, buf[1], buf[2], buf[3], buf[4], buf[5]);
+			if (!quiet)
+				NVT_ERR("error, retry=%d, buf[1]=0x%02X, 0x%02X, 0x%02X, 0x%02X, 0x%02X\n",
+					retry, buf[1], buf[2], buf[3], buf[4], buf[5]);
 			ret = -1;
 			break;
 		}
@@ -434,7 +436,8 @@ static int32_t nvt_check_fw_reset_state_tries(RST_COMPLETE_STATE check_reset_sta
 int32_t nvt_check_fw_reset_state(RST_COMPLETE_STATE check_reset_state)
 {
 	return nvt_check_fw_reset_state_tries(check_reset_state,
-					      (check_reset_state == RESET_STATE_INIT) ? 10 : 50);
+					      (check_reset_state == RESET_STATE_INIT) ? 10 : 50,
+					      false /* quiet */);
 }
 
 /*******************************************************
@@ -1512,9 +1515,13 @@ static int32_t nvt_ts_resume(struct device *dev)
 	 * firmware is in again (0xFE: 4 of 6 resumes on 2026-11-27), so the full 50 tries only held the touch back
 	 * 0.5 s before a download that then worked. 10 tries, as at init.
 	 */
-	ret = nvt_check_fw_reset_state_tries(RESET_STATE_REK, 10);
+	/*
+	 * After panel power-off the IC does not report its reset state until the
+	 * firmware is reloaded below; a failed pre-check here is expected, not an error.
+	 */
+	ret = nvt_check_fw_reset_state_tries(RESET_STATE_REK, 10, true /* quiet */);
 	if (ret)
-		NVT_ERR("reset-state check failed (%d)\n", ret);
+		NVT_LOG("reset-state pending (%d), reloading firmware\n", ret);
 
 	ret = nvt_update_firmware(ts->fw_name);
 	if (ret) {
