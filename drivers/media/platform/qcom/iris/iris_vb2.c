@@ -3,6 +3,7 @@
  * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
+#include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
 #include <linux/module.h>
 #include <media/videobuf2-dma-contig.h>
@@ -303,6 +304,25 @@ int iris_vb2_buf_prepare(struct vb2_buffer *vb)
 		    vb2_plane_size(vb, 0) < iris_get_buffer_size(inst, BUF_INPUT))
 			return -EINVAL;
 	}
+	/*
+	 * vb2 skips prepare cache maintenance for imported dma-bufs.
+	 * On legacy VPU5 a cached linear bitstream can be rewritten by
+	 * Codec2 while its attachment stays mapped across QBUF cycles.
+	 * End a CPU write access before submitting it to the decoder.
+	 */
+	if (inst->core->iris_platform_data->legacy_vpu5 &&
+	    inst->domain == DECODER && V4L2_TYPE_IS_OUTPUT(vb->type) &&
+	    vb->memory == VB2_MEMORY_DMABUF) {
+		struct dma_buf *dbuf = vb->planes[0].dbuf;
+		int ret;
+
+		ret = dma_buf_begin_cpu_access(dbuf, DMA_TO_DEVICE);
+		if (ret)
+			return ret;
+
+		return dma_buf_end_cpu_access(dbuf, DMA_TO_DEVICE);
+	}
+
 	return 0;
 }
 
@@ -374,3 +394,5 @@ exit:
 	}
 	mutex_unlock(&inst->lock);
 }
+
+MODULE_IMPORT_NS("DMA_BUF");
