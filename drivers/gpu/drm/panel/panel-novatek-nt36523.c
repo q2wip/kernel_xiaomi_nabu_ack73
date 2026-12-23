@@ -674,6 +674,17 @@ static int nabu_csot_init_sequence(struct panel_info *pinfo)
 	msleep(70);
 	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, 0x29);
 
+	/*
+	 * Vendor enables DISPPARAM_DIMMING 120 ms after panel-on, then
+	 * re-applies the TDDI touch sync page to the active 120 Hz mode.
+	 */
+	msleep(120);
+	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, 0x53, 0x2c);
+	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, 0xff, 0x2a);
+	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, 0x23, 0x0d);
+	usleep_range(1000, 1100);
+	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, 0xff, 0x10);
+
 	return dsi_ctx.accum_err;
 }
 
