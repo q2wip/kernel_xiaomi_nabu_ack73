@@ -635,7 +635,7 @@ int iris_set_profile_level_gen1(struct iris_inst *inst, enum platform_inst_fw_ca
 					     HFI_HOST_FLAGS_NONE,
 					     iris_get_port_info(inst, cap_id),
 					     HFI_PAYLOAD_U32_ENUM,
-					     &pl, sizeof(u32));
+					     &pl, sizeof(pl));
 }
 
 int iris_set_header_mode_gen1(struct iris_inst *inst, enum platform_inst_fw_cap_type cap_id)
@@ -847,19 +847,20 @@ int iris_set_entropy_mode_gen1(struct iris_inst *inst, enum platform_inst_fw_cap
 	const struct iris_hfi_session_ops *hfi_ops = inst->hfi_session_ops;
 	u32 entropy_mode = inst->fw_caps[cap_id].value;
 	u32 hfi_id = inst->fw_caps[cap_id].hfi_id;
-	u32 hfi_val;
+	struct hfi_h264_entropy_control entropy = {0};
 
 	if (inst->codec != V4L2_PIX_FMT_H264)
 		return 0;
 
-	hfi_val = (entropy_mode == V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CAVLC) ?
+	entropy.entropy_mode =
+		(entropy_mode == V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CAVLC) ?
 		HFI_H264_ENTROPY_CAVLC : HFI_H264_ENTROPY_CABAC;
 
 	return hfi_ops->session_set_property(inst, hfi_id,
 					 HFI_HOST_FLAGS_NONE,
 				     iris_get_port_info(inst, cap_id),
 				     HFI_PAYLOAD_U32,
-				     &hfi_val, sizeof(u32));
+				     &entropy, sizeof(entropy));
 }
 
 int iris_set_entropy_mode_gen2(struct iris_inst *inst, enum platform_inst_fw_cap_type cap_id)
