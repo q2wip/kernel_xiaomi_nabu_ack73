@@ -35,7 +35,7 @@
 
 /* CSOT Nabu pen firmware reports 8x panel coordinates, as in the stock
  * 4.14 driver wgp_stylus axis range (abs_*_max * 8 - 1). */
-#define NVT_PEN_SCALE 2
+#define NVT_PEN_SCALE 8
 
 struct nvt_ts_data *ts;
 
