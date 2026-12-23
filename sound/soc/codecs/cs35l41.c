@@ -1188,6 +1188,13 @@ static int cs35l41_get_system_name(struct cs35l41_private *cs35l41)
 				ret = -ENOMEM;
 				goto err;
 			}
+		} else if (!device_property_read_string(cs35l41->dev, "sound-name-prefix", &tmp)) {
+			/* Nabu DT identifies each amp (BR/TR/BL/TL) with sound-name-prefix. */
+			sub = kstrdup(tmp, GFP_KERNEL);
+			if (!sub) {
+				ret = -ENOMEM;
+				goto err;
+			}
 		}
 	}
 
