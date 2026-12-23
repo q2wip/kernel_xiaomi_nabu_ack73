@@ -8,6 +8,7 @@
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
 #include <linux/iopoll.h>
+#include <linux/of.h>
 
 #include "dsi_phy.h"
 #include "dsi.xml.h"
@@ -974,8 +975,13 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
 	u32 glbl_str_swi_cal_sel_ctrl, glbl_hstx_str_ctrl_0;
 	u32 glbl_rescode_top_ctrl, glbl_rescode_bot_ctrl;
 	u32 data;
+	bool cphy_strength;
 
 	DBG("");
+
+	cphy_strength = phy->cphy_mode &&
+		of_property_read_bool(phy->pdev->dev.of_node,
+				       "qcom,mdss-dsi-cphy-strength");
 
 	if (phy->cphy_mode)
 		ret = msm_dsi_cphy_timing_calc_v4(timing, clk_req);
@@ -1090,6 +1096,15 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
 		glbl_rescode_bot_ctrl = 0x3c;
 	}
 
+	/* nabu/K82 panel selects the 4.14 CPHY strength configuration. */
+	if (cphy_strength) {
+		vreg_ctrl_0 = 0x50;
+		vreg_ctrl_1 = 0x54;
+		glbl_pemph_ctrl_0 = 0x00;
+		glbl_rescode_top_ctrl = 0x1f;
+		glbl_rescode_bot_ctrl = 0x1f;
+	}
+
 	spin_lock_irqsave(&pll->pll_enable_lock, flags);
 	pll->pll_enable_cnt = 1;
 	/* de-assert digital and pll power down */
@@ -1128,12 +1143,15 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
 	       base + REG_DSI_7nm_PHY_CMN_GLBL_HSTX_STR_CTRL_0);
 	writel(glbl_pemph_ctrl_0,
 	       base + REG_DSI_7nm_PHY_CMN_GLBL_PEMPH_CTRL_0);
-	if (phy->cphy_mode)
+	if (phy->cphy_mode && !cphy_strength)
 		writel(0x01, base + REG_DSI_7nm_PHY_CMN_GLBL_PEMPH_CTRL_1);
 	writel(glbl_rescode_top_ctrl,
 	       base + REG_DSI_7nm_PHY_CMN_GLBL_RESCODE_OFFSET_TOP_CTRL);
 	writel(glbl_rescode_bot_ctrl,
 	       base + REG_DSI_7nm_PHY_CMN_GLBL_RESCODE_OFFSET_BOT_CTRL);
+	if (cphy_strength)
+		writel(0x1f,
+		       base + REG_DSI_7nm_PHY_CMN_GLBL_RESCODE_OFFSET_MID_CTRL);
 	writel(0x55, base + REG_DSI_7nm_PHY_CMN_GLBL_LPTX_STR_CTRL);
 
 	/* Remove power down from all blocks */

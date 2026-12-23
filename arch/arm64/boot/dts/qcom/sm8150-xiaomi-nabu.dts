@@ -181,6 +181,8 @@
 		gpio = <&tlmm 114 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
 		regulator-boot-on;
+		pinctrl-names = "default";
+		pinctrl-0 = <&display_panel_enp_default>;
 	};
 
 	bl_vddneg_5p5: bl-vddneg-regulator {
@@ -192,6 +194,8 @@
 		gpio = <&tlmm 115 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
 		regulator-boot-on;
+		pinctrl-names = "default";
+		pinctrl-0 = <&display_panel_enn_default>;
 	};
 
 	vph_pwr: vph-pwr-regulator {
@@ -345,8 +349,8 @@
 		};
 
 		vreg_l14a_1p8: ldo14 {
-			regulator-min-microvolt = <1880000>;
-			regulator-max-microvolt = <1880000>;
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
 
@@ -651,6 +655,9 @@
 	qcom,dual-dsi-mode;
 	qcom,sync-dual-dsi;
 	qcom,master-dsi;
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&sde_dsi_active>;
+	pinctrl-1 = <&sde_dsi_suspend>;
 	status = "okay";
 
 	display_panel: panel@0 {
@@ -692,6 +699,7 @@
 &mdss_dsi0_phy {
 	vdds-supply = <&vreg_l5a_0p8>;
 	phy-type = <PHY_TYPE_CPHY>;
+	qcom,mdss-dsi-cphy-strength;
 	status = "okay";
 };
 
@@ -712,6 +720,7 @@
 &mdss_dsi1_phy {
 	vdds-supply = <&vreg_l5a_0p8>;
 	phy-type = <PHY_TYPE_CPHY>;
+	qcom,mdss-dsi-cphy-strength;
 	status = "okay";
 };
 
@@ -1456,6 +1465,56 @@
 					output-low;
 				};
 			};
+
+		display_panel_enp_default: display_panel_enp_default {
+			mux {
+				pins = "gpio114";
+				function = "gpio";
+			};
+			config {
+				pins = "gpio114";
+				drive-strength = <8>;
+				bias-disable;
+				output-high;
+			};
+		};
+
+		display_panel_enn_default: display_panel_enn_default {
+			mux {
+				pins = "gpio115";
+				function = "gpio";
+			};
+			config {
+				pins = "gpio115";
+				drive-strength = <8>;
+				bias-disable;
+				output-high;
+			};
+		};
+
+		sde_dsi_active: sde_dsi_active {
+			mux {
+				pins = "gpio6", "gpio7";
+				function = "gpio";
+			};
+			config {
+				pins = "gpio6", "gpio7";
+				drive-strength = <8>;
+				bias-disable;
+			};
+		};
+
+		sde_dsi_suspend: sde_dsi_suspend {
+			mux {
+				pins = "gpio6", "gpio7";
+				function = "gpio";
+			};
+			config {
+				pins = "gpio6", "gpio7";
+				drive-strength = <2>;
+				bias-pull-down;
+			};
+		};
 };
 
 / {

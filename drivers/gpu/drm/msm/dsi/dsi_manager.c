@@ -263,7 +263,7 @@ phy_en_fail:
 	return ret;
 }
 
-static void dsi_mgr_bridge_power_off(struct drm_bridge *bridge)
+static void __maybe_unused dsi_mgr_bridge_power_off(struct drm_bridge *bridge)
 {
 	int id = dsi_mgr_bridge_get_id(bridge);
 	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
@@ -294,6 +294,29 @@ static void dsi_blank_work_fn(struct work_struct *work)
 static void dsi_mgr_bridge_enable(struct drm_bridge *bridge,
 				  struct drm_atomic_commit *commit)
 {
+	int id = dsi_mgr_bridge_get_id(bridge);
+	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
+	struct msm_dsi *msm_dsi1 = dsi_mgr_get_dsi(DSI_1);
+	struct mipi_dsi_host *host = msm_dsi->host;
+	bool is_bonded_dsi = IS_BONDED_DSI();
+	int ret;
+
+	/*
+	 * Enable the DSI video engine only after panel prepare has sent the
+	 * init sequence, mirroring 4.14 (video engine enabled after 0x29).
+	 */
+	if (!is_bonded_dsi || IS_MASTER_DSI_LINK(id)) {
+		ret = msm_dsi_host_enable(host);
+		if (ret)
+			pr_err("%s: enable host %d failed, %d\n", __func__, id, ret);
+
+		if (is_bonded_dsi && msm_dsi1) {
+			ret = msm_dsi_host_enable(msm_dsi1->host);
+			if (ret)
+				pr_err("%s: enable host1 failed, %d\n", __func__, ret);
+		}
+	}
+
 	if (!dsi_blank_work_inited) {
 		INIT_WORK(&dsi_blank_work, dsi_blank_work_fn);
 		dsi_blank_work_inited = true;
@@ -306,8 +329,6 @@ static void dsi_mgr_bridge_pre_enable(struct drm_bridge *bridge,
 {
 	int id = dsi_mgr_bridge_get_id(bridge);
 	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
-	struct msm_dsi *msm_dsi1 = dsi_mgr_get_dsi(DSI_1);
-	struct mipi_dsi_host *host = msm_dsi->host;
 	bool is_bonded_dsi = IS_BONDED_DSI();
 	int ret;
 
@@ -322,27 +343,6 @@ static void dsi_mgr_bridge_pre_enable(struct drm_bridge *bridge,
 		dev_err(&msm_dsi->pdev->dev, "Power on failed: %d\n", ret);
 		return;
 	}
-
-	ret = msm_dsi_host_enable(host);
-	if (ret) {
-		pr_err("%s: enable host %d failed, %d\n", __func__, id, ret);
-		goto host_en_fail;
-	}
-
-	if (is_bonded_dsi && msm_dsi1) {
-		ret = msm_dsi_host_enable(msm_dsi1->host);
-		if (ret) {
-			pr_err("%s: enable host1 failed, %d\n", __func__, ret);
-			goto host1_en_fail;
-		}
-	}
-
-	return;
-
-host1_en_fail:
-	msm_dsi_host_disable(host);
-host_en_fail:
-	dsi_mgr_bridge_power_off(bridge);
 }
 
 void msm_dsi_manager_tpg_enable(void)

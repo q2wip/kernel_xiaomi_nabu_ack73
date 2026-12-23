@@ -1235,6 +1235,9 @@ static int nt36523_prepare(struct drm_panel *panel)
 		return ret;
 	}
 
+	/* 4.14 panel supply sequence: vddio 20ms, enp 10ms, enn 10ms before reset. */
+	msleep(40);
+
 	nt36523_reset(pinfo);
 
 	ret = pinfo->desc->init_sequence(pinfo);

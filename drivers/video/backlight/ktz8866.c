@@ -132,6 +132,10 @@ static void ktz8866_init(struct ktz8866 *ktz)
 {
 	unsigned int val = 0;
 
+	/* Match the 4.14 KTZ8866 configuration: BL_CFG1=0x33 and full-scale current 0xB1. */
+	ktz8866_write(ktz, BL_CFG1, 0x33);
+	ktz8866_write(ktz, PWM_RAMP_TIME, 0xB1);
+
 	if (!of_property_read_u32(ktz->client->dev.of_node, "current-num-sinks", &val))
 		ktz8866_write(ktz, BL_EN, BIT(val) - 1);
 	else
