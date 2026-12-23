@@ -2,6 +2,7 @@
 // Copyright (c) 2011-2017, The Linux Foundation. All rights reserved.
 // Copyright (c) 2018, Linaro Limited
 
+#include <linux/delay.h>
 #include <linux/slab.h>
 #include <linux/wait.h>
 #include <linux/kernel.h>
@@ -254,6 +255,13 @@ int q6core_get_svc_api_info(int svc_id, struct q6core_svc_api_info *ainfo)
 
 	mutex_lock(&g_core->lock);
 	if (!g_core->is_version_requested) {
+		/*
+		 * On Nabu, APR is enumerated before the audio PD is ready.
+		 * An early version request can stall all LPASS GLINK traffic,
+		 * including sysmon and SLIMbus. Delay only the initial query.
+		 */
+		if (of_machine_is_compatible("xiaomi,nabu"))
+			msleep(150);
 		if (q6core_get_fwk_versions(g_core) == -ENOTSUPP)
 			q6core_get_svc_versions(g_core);
 		g_core->is_version_requested = true;
