@@ -9,6 +9,7 @@
 #include "iris_buffer.h"
 #include "iris_common.h"
 #include "iris_ctrls.h"
+#include "iris_hfi_gen1_defines.h"
 #include "iris_instance.h"
 #include "iris_power.h"
 #include "iris_vdec.h"
@@ -94,16 +95,6 @@ static bool check_format(struct iris_inst *inst, u32 pixfmt, u32 type)
 
 	if (i == size)
 		return false;
-
-	if (type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
-		if (iris_fmt_is_8bit(pixfmt) &&
-		    inst->fw_caps[BIT_DEPTH].value == BIT_DEPTH_10)
-			return false;
-
-		if (iris_fmt_is_10bit(pixfmt) &&
-		    inst->fw_caps[BIT_DEPTH].value != BIT_DEPTH_10)
-			return false;
-	}
 
 	return true;
 }
@@ -204,6 +195,27 @@ int iris_vdec_try_fmt(struct iris_inst *inst, struct v4l2_format *f)
 	return 0;
 }
 
+static void iris_vdec_update_min_buffers(struct iris_inst *inst)
+{
+	struct vb2_queue *dst_q;
+	struct v4l2_ctrl *ctrl;
+
+	/*
+	 * Userspace negotiates the capture queue (and queries
+	 * V4L2_CID_MIN_BUFFERS_FOR_CAPTURE) before streaming starts, long
+	 * before firmware reports its buffer requirements.  Publish the
+	 * codec-derived minimum as soon as the format is known so the
+	 * capture queue is allocated with enough buffers.
+	 */
+	ctrl = v4l2_ctrl_find(&inst->ctrl_handler,
+			      V4L2_CID_MIN_BUFFERS_FOR_CAPTURE);
+	if (ctrl)
+		v4l2_ctrl_s_ctrl(ctrl, inst->buffers[BUF_OUTPUT].min_count);
+
+	dst_q = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
+	dst_q->min_reqbufs_allocation = inst->buffers[BUF_OUTPUT].min_count;
+}
+
 int iris_vdec_s_fmt(struct iris_inst *inst, struct v4l2_format *f)
 {
 	struct v4l2_format *fmt, *output_fmt;
@@ -264,6 +276,8 @@ int iris_vdec_s_fmt(struct iris_inst *inst, struct v4l2_format *f)
 		inst->crop.top = 0;
 		inst->crop.width = f->fmt.pix_mp.width;
 		inst->crop.height = f->fmt.pix_mp.height;
+
+		iris_vdec_update_min_buffers(inst);
 		break;
 	case V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:
 		if (!check_format(inst, f->fmt.pix_mp.pixelformat, f->type))
@@ -302,6 +316,9 @@ int iris_vdec_s_fmt(struct iris_inst *inst, struct v4l2_format *f)
 		inst->crop.left = 0;
 		inst->crop.width = f->fmt.pix_mp.width;
 		inst->crop.height = f->fmt.pix_mp.height;
+		inst->capture_format_changed = true;
+
+		iris_vdec_update_min_buffers(inst);
 		break;
 	default:
 		return -EINVAL;
@@ -349,6 +366,9 @@ void iris_vdec_src_change(struct iris_inst *inst)
 	struct v4l2_event event = {0};
 	struct vb2_queue *src_q;
 
+	if (inst->m2m_ctx_released)
+		return;
+
 	src_q = v4l2_m2m_get_src_vq(m2m_ctx);
 	if (!vb2_is_streaming(src_q))
 		return;
@@ -365,6 +385,25 @@ int iris_vdec_streamon_input(struct iris_inst *inst)
 	ret = iris_set_properties(inst, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
 	if (ret)
 		return ret;
+
+	if (inst->core->iris_platform_data->legacy_vpu5 &&
+	    (inst->codec == V4L2_PIX_FMT_H264 || inst->codec == V4L2_PIX_FMT_HEVC) &&
+	    inst->display_delay_enable && !inst->display_delay) {
+		const struct iris_hfi_session_ops *hfi_ops = inst->hfi_session_ops;
+		u32 output_order = HFI_OUTPUT_ORDER_DECODE;
+
+		ret = hfi_ops->session_set_property(inst,
+						     HFI_PROPERTY_PARAM_VDEC_OUTPUT_ORDER,
+						     HFI_HOST_FLAGS_NONE, HFI_PORT_BITSTREAM,
+						     HFI_PAYLOAD_U32_ENUM, &output_order,
+						     sizeof(output_order));
+		if (ret) {
+			dev_err(inst->core->dev,
+				"Iris1: setting decode-order output failed: %d\n",
+				ret);
+			return ret;
+		}
+	}
 
 	ret = iris_alloc_and_queue_persist_bufs(inst, BUF_PERSIST);
 	if (ret)

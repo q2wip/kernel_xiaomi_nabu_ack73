@@ -6,7 +6,10 @@
 #ifndef __IRIS_INSTANCE_H__
 #define __IRIS_INSTANCE_H__
 
+#include <linux/kref.h>
+
 #include <media/v4l2-ctrls.h>
+#include <linux/dma-mapping.h>
 
 #include "iris_buffer.h"
 #include "iris_core.h"
@@ -35,6 +38,7 @@ enum iris_fmt_type_cap {
  * struct iris_inst - holds per video instance parameters
  *
  * @list: used for attach an instance to the core
+ * @kref: reference count, keeps the instance alive while the IRQ thread uses it
  * @core: pointer to core structure
  * @session_id: id of current video session
  * @hfi_session_ops: iris HFI session ops
@@ -61,6 +65,8 @@ enum iris_fmt_type_cap {
  * @icc_data: structure of interconnect data
  * @m2m_dev:	a reference to m2m device structure
  * @m2m_ctx:	a reference to m2m context structure
+ * @m2m_ctx_released: @m2m_ctx is being released by iris_close(), response
+ *	handlers must not use it anymore
  * @sequence_cap: a sequence counter for capture queue
  * @sequence_out: a sequence counter for output queue
  * @tss: timestamp metadata
@@ -82,6 +88,7 @@ enum iris_fmt_type_cap {
 
 struct iris_inst {
 	struct list_head		list;
+	struct kref			kref;
 	struct iris_core		*core;
 	u32				session_id;
 	const struct iris_hfi_session_ops	*hfi_session_ops;
@@ -99,6 +106,8 @@ struct iris_inst {
 	u32				flush_responses_pending;
 	struct platform_inst_fw_cap	fw_caps[INST_FW_CAP_MAX];
 	struct iris_buffers		buffers[BUF_TYPE_MAX];
+	u32				fw_buffer_sizes[BUF_TYPE_MAX];
+	bool				capture_format_changed;
 	u32				fw_min_count;
 	enum iris_inst_state		state;
 	enum iris_inst_sub_state	sub_state;
@@ -108,6 +117,13 @@ struct iris_inst {
 	struct icc_vote_data		icc_data;
 	struct v4l2_m2m_dev		*m2m_dev;
 	struct v4l2_m2m_ctx		*m2m_ctx;
+	/*
+	 * Set under @lock before iris_close() releases @m2m_ctx. The IRQ
+	 * thread can still look the instance up on core->instances until the
+	 * session is removed, so a response handler that takes @lock after
+	 * this is set must leave @m2m_ctx alone.
+	 */
+	bool				m2m_ctx_released;
 	u32				sequence_cap;
 	u32				sequence_out;
 	struct iris_ts_metadata		tss[VIDEO_MAX_FRAME];
@@ -125,6 +141,15 @@ struct iris_inst {
 	u32				enc_scale_height;
 	u32				hfi_layer_type;
 	u32				hfi_layer_count;
+	u32				display_delay;
+	bool				display_delay_enable;
+	/*
+	 * VP9 extradata: firmware requires a valid extradata_buffer address
+	 * on every HFI_CMD_SESSION_FILL_BUFFER for VP9 sessions.
+	 */
+	dma_addr_t			extradata_da;
+	void				*extradata_kvaddr;
+	size_t				extradata_size;
 };
 
 #endif

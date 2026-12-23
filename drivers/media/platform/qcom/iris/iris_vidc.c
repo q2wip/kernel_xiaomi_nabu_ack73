@@ -40,7 +40,26 @@ static void iris_v4l2_fh_deinit(struct iris_inst *inst, struct file *filp)
 	v4l2_fh_exit(&inst->fh);
 }
 
-static void iris_add_session(struct iris_inst *inst)
+static void iris_free_extradata(struct iris_inst *inst);
+
+static void iris_inst_release(struct kref *kref)
+{
+	struct iris_inst *inst = container_of(kref, struct iris_inst, kref);
+
+	mutex_destroy(&inst->ctx_q_lock);
+	mutex_destroy(&inst->lock);
+	iris_free_extradata(inst);
+	kfree(inst->fmt_src);
+	kfree(inst->fmt_dst);
+	kfree(inst);
+}
+
+void iris_inst_put(struct iris_inst *inst)
+{
+	kref_put(&inst->kref, iris_inst_release);
+}
+
+static int iris_add_session(struct iris_inst *inst)
 {
 	struct iris_core *core = inst->core;
 	struct iris_inst *iter;
@@ -51,10 +70,16 @@ static void iris_add_session(struct iris_inst *inst)
 	list_for_each_entry(iter, &core->instances, list)
 		count++;
 
-	if (count < core->iris_platform_data->max_session_count)
-		list_add_tail(&inst->list, &core->instances);
+	if (count >= core->iris_platform_data->max_session_count) {
+		mutex_unlock(&core->lock);
+		return -EBUSY;
+	}
+
+	list_add_tail(&inst->list, &core->instances);
 
 	mutex_unlock(&core->lock);
+
+	return 0;
 }
 
 static void iris_remove_session(struct iris_inst *inst)
@@ -165,6 +190,7 @@ int iris_open(struct file *filp)
 	inst->domain = session_type;
 	inst->session_id = hash32_ptr(inst);
 	inst->state = IRIS_INST_DEINIT;
+	kref_init(&inst->kref);
 
 	mutex_init(&inst->lock);
 	mutex_init(&inst->ctx_q_lock);
@@ -206,12 +232,17 @@ int iris_open(struct file *filp)
 	if (ret)
 		goto fail_m2m_ctx_release;
 
-	iris_add_session(inst);
+	ret = iris_add_session(inst);
+	if (ret)
+		goto fail_inst_deinit;
 
 	inst->fh.m2m_ctx = inst->m2m_ctx;
 
 	return 0;
 
+fail_inst_deinit:
+	kfree(inst->fmt_src);
+	kfree(inst->fmt_dst);
 fail_m2m_ctx_release:
 	v4l2_m2m_ctx_release(inst->m2m_ctx);
 fail_m2m_release:
@@ -223,6 +254,18 @@ fail_v4l2_fh_deinit:
 	kfree(inst);
 
 	return ret;
+}
+
+static void iris_free_extradata(struct iris_inst *inst)
+{
+	if (!inst->extradata_kvaddr)
+		return;
+
+	dma_free_coherent(inst->core->dev, inst->extradata_size,
+			  inst->extradata_kvaddr, inst->extradata_da);
+	inst->extradata_kvaddr = NULL;
+	inst->extradata_da     = 0;
+	inst->extradata_size   = 0;
 }
 
 static void iris_session_close(struct iris_inst *inst)
@@ -242,6 +285,12 @@ static void iris_session_close(struct iris_inst *inst)
 
 	if (wait_for_response)
 		iris_wait_for_session_response(inst, false);
+
+	/*
+	 * SESSION_END has been queued and, if queued successfully, acknowledged
+	 * by the wait above. A queue failure leaves no live firmware session.
+	 */
+	iris_free_extradata(inst);
 }
 
 static void iris_check_num_queued_internal_buffers(struct iris_inst *inst, u32 plane)
@@ -288,10 +337,22 @@ int iris_close(struct file *filp)
 {
 	struct iris_inst *inst = iris_get_inst(filp);
 
+	/*
+	 * The instance stays on core->instances until iris_remove_session()
+	 * below, so the IRQ thread can still find it and run a response
+	 * handler. Those handlers take inst->lock, hence set the flag under
+	 * the same lock before releasing the controls and context: from then
+	 * on they know teardown has started and leave them alone.
+	 */
+	mutex_lock(&inst->lock);
+	inst->m2m_ctx_released = true;
+	mutex_unlock(&inst->lock);
+
 	v4l2_ctrl_handler_free(&inst->ctrl_handler);
 	v4l2_m2m_ctx_release(inst->m2m_ctx);
 	v4l2_m2m_release(inst->m2m_dev);
 	mutex_lock(&inst->lock);
+	inst->m2m_ctx = NULL;
 	iris_session_close(inst);
 	iris_inst_change_state(inst, IRIS_INST_DEINIT);
 	iris_v4l2_fh_deinit(inst, filp);
@@ -301,11 +362,7 @@ int iris_close(struct file *filp)
 	iris_check_num_queued_internal_buffers(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
 	iris_remove_session(inst);
 	mutex_unlock(&inst->lock);
-	mutex_destroy(&inst->ctx_q_lock);
-	mutex_destroy(&inst->lock);
-	kfree(inst->fmt_src);
-	kfree(inst->fmt_dst);
-	kfree(inst);
+	iris_inst_put(inst);
 
 	return 0;
 }
@@ -438,14 +495,14 @@ static int iris_enum_frameintervals(struct file *filp, void *fh,
 	mbpf = NUM_MBS_PER_FRAME(fival->height, fival->width);
 	fps = DIV_ROUND_UP(core->iris_platform_data->max_core_mbps, mbpf);
 
-	fival->type = V4L2_FRMIVAL_TYPE_STEPWISE;
+	fival->type = V4L2_FRMIVAL_TYPE_CONTINUOUS;
 	fival->stepwise.min.numerator = 1;
 	fival->stepwise.min.denominator =
 			min_t(u32, fps, MAXIMUM_FPS);
 	fival->stepwise.max.numerator = 1;
 	fival->stepwise.max.denominator = 1;
 	fival->stepwise.step.numerator = 1;
-	fival->stepwise.step.denominator = MAXIMUM_FPS;
+	fival->stepwise.step.denominator = 1;
 
 	return 0;
 }
@@ -466,7 +523,7 @@ static int iris_querycap(struct file *filp, void *fh, struct v4l2_capability *ca
 		info = "enc";
 	}
 	snprintf(cap->bus_info, sizeof(cap->bus_info),
-		 "plat:%s:%s", dev_name(core->dev), info);
+		 "platform:%s:%s", dev_name(core->dev), info);
 
 	return 0;
 }

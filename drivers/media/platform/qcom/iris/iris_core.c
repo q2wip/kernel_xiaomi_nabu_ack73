@@ -10,6 +10,22 @@
 #include "iris_state.h"
 #include "iris_vpu_common.h"
 
+void iris_core_deinit_locked(struct iris_core *core, bool power_off)
+{
+	if (core->state == IRIS_CORE_DEINIT)
+		return;
+
+	if (core->iris_platform_data->legacy_vpu5)
+		iris_set_hw_state(core, false);
+	iris_fw_unload(core);
+
+	if (power_off)
+		iris_vpu_power_off(core);
+
+	iris_hfi_queues_deinit(core);
+	core->state = IRIS_CORE_DEINIT;
+}
+
 void iris_core_deinit(struct iris_core *core)
 {
 	int ret;
@@ -17,15 +33,7 @@ void iris_core_deinit(struct iris_core *core)
 	ret = pm_runtime_resume_and_get(core->dev);
 
 	mutex_lock(&core->lock);
-	if (core->state != IRIS_CORE_DEINIT) {
-		iris_fw_unload(core);
-
-		if (!ret)
-			iris_vpu_power_off(core);
-
-		iris_hfi_queues_deinit(core);
-		core->state = IRIS_CORE_DEINIT;
-	}
+	iris_core_deinit_locked(core, !ret);
 	mutex_unlock(&core->lock);
 
 	if (!ret)
@@ -76,6 +84,15 @@ int iris_core_init(struct iris_core *core)
 	if (ret)
 		goto error_power_off;
 
+	if (core->iris_platform_data->legacy_vpu5) {
+		ret = iris_set_hw_state(core, true);
+		if (ret) {
+			dev_err(core->dev,
+				"failed to resume secure VPU5 hardware state: %d\n", ret);
+			goto error_unload_fw;
+		}
+	}
+
 	ret = iris_vpu_boot_firmware(core);
 	if (ret)
 		goto error_unload_fw;
@@ -95,6 +112,8 @@ int iris_core_init(struct iris_core *core)
 	return iris_wait_for_system_response(core);
 
 error_unload_fw:
+	if (core->iris_platform_data->legacy_vpu5)
+		iris_set_hw_state(core, false);
 	iris_fw_unload(core);
 error_power_off:
 	iris_vpu_power_off(core);
