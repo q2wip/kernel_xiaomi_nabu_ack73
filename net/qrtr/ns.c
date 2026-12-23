@@ -5,6 +5,7 @@
  * Copyright (c) 2020, Linaro Ltd.
  */
 
+#include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/qrtr.h>
 #include <linux/workqueue.h>
@@ -25,6 +26,7 @@ static struct {
 	u32 lookup_count;
 	struct workqueue_struct *workqueue;
 	struct work_struct work;
+	struct delayed_work reannounce_work;
 	void (*saved_data_ready)(struct sock *sk);
 	int local_node;
 } qrtr_ns;
@@ -70,6 +72,12 @@ struct qrtr_node {
 	unsigned int id;
 	struct xarray servers;
 	u32 server_count;
+	/* Number of HELLOs sent to this remote node */
+	unsigned int hello_count;
+	/* Number of local service-list announcements sent to this node */
+	unsigned int announce_count;
+	/* Whether the local service list was logged for this node */
+	bool local_services_logged;
 };
 
 /* Max nodes, server, lookup limits are chosen based on the current platform
@@ -79,6 +87,14 @@ struct qrtr_node {
 #define QRTR_NS_MAX_NODES   512
 #define QRTR_NS_MAX_SERVERS 256
 #define QRTR_NS_MAX_LOOKUPS 128
+/* Bound HELLO replies to avoid a HELLO loop with a remote peer that also
+ * answers every HELLO, while still allowing one retry if the first packet
+ * arrived before the remote QRTR stack was ready.
+ */
+#define QRTR_NS_MAX_HELLO   2
+/* Initial announcement and one delayed retry per node. */
+#define QRTR_NS_MAX_ANNOUNCE 2
+#define QRTR_NS_REANNOUNCE_MS 1000
 
 static u16 node_count;
 
@@ -212,28 +228,45 @@ static void lookup_notify(struct sockaddr_qrtr *to, struct qrtr_server *srv,
 		pr_err("failed to send lookup notification\n");
 }
 
-static int announce_servers(struct sockaddr_qrtr *sq)
+static int announce_servers(struct sockaddr_qrtr *sq,
+			    unsigned int *sent_out, unsigned int *total_out)
 {
 	struct qrtr_server *srv;
 	struct qrtr_node *node;
 	unsigned long index;
+	unsigned int sent = 0;
+	unsigned int total = 0;
 	int ret;
 
 	node = node_get(qrtr_ns.local_node);
 	if (!node)
-		return 0;
+		goto out;
 
 	/* Announce the list of servers registered in this node */
 	xa_for_each(&node->servers, index, srv) {
+		total++;
 		ret = service_announce_new(sq, srv);
 		if (ret < 0) {
 			if (ret == -ENODEV)
 				continue;
 
 			pr_err("failed to announce new service\n");
+			if (sent_out)
+				*sent_out = sent;
+			if (total_out)
+				*total_out = total;
 			return ret;
 		}
+		sent++;
 	}
+
+out:
+	if (sent_out)
+		*sent_out = sent;
+	if (total_out)
+		*total_out = total;
+	if (total && !sent)
+		return -ENODEV;
 	return 0;
 }
 
@@ -349,16 +382,123 @@ static int say_hello(struct sockaddr_qrtr *dest)
 	return ret;
 }
 
+/*
+ * Complete the bring-up handshake with a remote QRTR node and announce
+ * the local services to it.
+ *
+ * Reply to HELLO and fall back to the first NEW_SERVER for silent
+ * peers. Replaying the local list for every registration consumes
+ * GLINK receive intents while early QMI clients also need them.
+ */
+static int qrtr_ns_announce_to_node(struct qrtr_node *node, bool from_hello)
+{
+	struct sockaddr_qrtr ctrl = {
+		.sq_family = AF_QIPCRTR,
+		.sq_node = node->id,
+		.sq_port = QRTR_PORT_CTRL,
+	};
+	unsigned int sent = 0;
+	unsigned int total = 0;
+	bool sent_hello = false;
+	int ret;
+
+	if (!from_hello && node->announce_count >= QRTR_NS_MAX_ANNOUNCE)
+		return 0;
+
+	if ((!node->hello_count || from_hello) &&
+	    node->hello_count < QRTR_NS_MAX_HELLO) {
+		ret = say_hello(&ctrl);
+		if (ret < 0)
+			return ret;
+		node->hello_count++;
+		sent_hello = true;
+	}
+
+	if (!node->local_services_logged) {
+		struct qrtr_node *local = node_get(qrtr_ns.local_node);
+		struct qrtr_server *srv;
+		unsigned long index;
+		unsigned int listed = 0;
+
+		if (local) {
+			xa_for_each(&local->servers, index, srv) {
+				pr_info("qrtr_ns: node %u local svc 0x%x/0x%x port %u\n",
+					node->id, srv->service, srv->instance,
+					srv->port);
+				listed++;
+			}
+		}
+		if (listed)
+			node->local_services_logged = true;
+	}
+
+	ret = announce_servers(&ctrl, &sent, &total);
+	if (ret < 0) {
+		pr_err_ratelimited("qrtr_ns: node %u local service send failed: %d (%u/%u)\n",
+				   node->id, ret, sent, total);
+		return ret;
+	}
+
+	node->announce_count++;
+	pr_info("qrtr_ns: node %u %s (hello=%u) sent %u/%u local services (attempt %u)\n",
+		node->id, sent_hello ? "sent HELLO" : "no HELLO",
+		node->hello_count, sent, total, node->announce_count);
+
+	return 0;
+}
+
+static void qrtr_ns_reannounce_work(struct work_struct *work)
+{
+	struct qrtr_node *node;
+	unsigned long index;
+
+	/*
+	 * Runs on the same ordered workqueue as qrtr_ns_worker(), so the
+	 * nodes xarray is stable here.  Skip the local node itself and remotes
+	 * which already received the maximum number of announcements.
+	 */
+	xa_for_each(&nodes, index, node) {
+		if (node->id == qrtr_ns.local_node)
+			continue;
+		if (node->announce_count >= QRTR_NS_MAX_ANNOUNCE)
+			continue;
+		qrtr_ns_announce_to_node(node, false);
+	}
+}
+
+static void qrtr_ns_arm_reannounce(void)
+{
+	mod_delayed_work(qrtr_ns.workqueue, &qrtr_ns.reannounce_work,
+			 msecs_to_jiffies(QRTR_NS_REANNOUNCE_MS));
+}
+
 /* Announce the list of servers registered on the local node */
 static int ctrl_cmd_hello(struct sockaddr_qrtr *sq)
 {
+	struct qrtr_node *node;
 	int ret;
+
+	if (sq->sq_node != qrtr_ns.local_node &&
+	    sq->sq_node != QRTR_NODE_BCAST) {
+		node = node_get(sq->sq_node);
+		if (!node)
+			return -ENOMEM;
+
+		/* A remote HELLO is always answered with the local service
+		 * list, even if an earlier NEW_SERVER already triggered an
+		 * announcement.  This mirrors Linux 6.12 ns.c and recovers a
+		 * service list dropped before the remote QRTR RX path was up.
+		 */
+		ret = qrtr_ns_announce_to_node(node, true);
+		qrtr_ns_arm_reannounce();
+		return ret;
+	}
 
 	ret = say_hello(sq);
 	if (ret < 0)
 		return ret;
 
-	return announce_servers(sq);
+	return announce_servers(sq, NULL, NULL);
 }
 
 static int ctrl_cmd_bye(struct sockaddr_qrtr *from)
@@ -534,6 +674,17 @@ static int ctrl_cmd_new_server(struct sockaddr_qrtr *from,
 		lookup_notify(&lookup->sq, srv, true);
 	}
 
+	/* A HELLO normally precedes the registration burst. */
+	if (from->sq_node != qrtr_ns.local_node &&
+	    from->sq_node != QRTR_NODE_BCAST) {
+		struct qrtr_node *from_node = node_get(from->sq_node);
+
+		if (from_node && !from_node->announce_count) {
+			qrtr_ns_announce_to_node(from_node, false);
+			qrtr_ns_arm_reannounce();
+		}
+	}
+
 	return ret;
 }
 
@@ -675,6 +826,18 @@ static void qrtr_ns_worker(struct work_struct *work)
 			trace_qrtr_ns_message(qrtr_ctrl_pkt_strings[cmd],
 					      sq.sq_node, sq.sq_port);
 
+		if (sq.sq_node != qrtr_ns.local_node &&
+		    sq.sq_node != QRTR_NODE_BCAST &&
+		    (cmd == QRTR_TYPE_HELLO ||
+		     cmd == QRTR_TYPE_NEW_SERVER ||
+		     cmd == QRTR_TYPE_DEL_SERVER ||
+		     cmd == QRTR_TYPE_BYE ||
+		     cmd == QRTR_TYPE_NEW_LOOKUP ||
+		     cmd == QRTR_TYPE_DEL_LOOKUP))
+			pr_info("qrtr_ns: rx %s (cmd %u) from node %u:%u\n",
+				qrtr_ctrl_pkt_strings[cmd], cmd,
+				sq.sq_node, sq.sq_port);
+
 		ret = 0;
 		switch (cmd) {
 		case QRTR_TYPE_HELLO:
@@ -740,6 +903,7 @@ int qrtr_ns_init(void)
 
 	INIT_LIST_HEAD(&qrtr_ns.lookups);
 	INIT_WORK(&qrtr_ns.work, qrtr_ns_worker);
+	INIT_DELAYED_WORK(&qrtr_ns.reannounce_work, qrtr_ns_reannounce_work);
 
 	ret = sock_create_kern(&init_net, AF_QIPCRTR, SOCK_DGRAM,
 			       PF_QIPCRTR, &qrtr_ns.sock);
@@ -803,6 +967,7 @@ err_wq:
 	qrtr_ns.sock->sk->sk_data_ready = qrtr_ns.saved_data_ready;
 	write_unlock_bh(&qrtr_ns.sock->sk->sk_callback_lock);
 
+	cancel_delayed_work_sync(&qrtr_ns.reannounce_work);
 	destroy_workqueue(qrtr_ns.workqueue);
 err_sock:
 	sock_release(qrtr_ns.sock);
@@ -817,6 +982,7 @@ void qrtr_ns_remove(void)
 	write_unlock_bh(&qrtr_ns.sock->sk->sk_callback_lock);
 
 	cancel_work_sync(&qrtr_ns.work);
+	cancel_delayed_work_sync(&qrtr_ns.reannounce_work);
 	synchronize_net();
 	destroy_workqueue(qrtr_ns.workqueue);
 
