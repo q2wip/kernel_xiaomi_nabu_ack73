@@ -324,8 +324,9 @@ static const struct dpu_intf_cfg sm8150_intf[] = {
 };
 
 static const struct dpu_perf_cfg sm8150_perf_data = {
-	.max_bw_low = 12800000,
-	.max_bw_high = 12800000,
+	/* UBWC disabled during bring-up: allow 1600x2560@120 non-UBWC composition */
+	.max_bw_low = 16000000,
+	.max_bw_high = 16000000,
 	.min_core_ib = 2400000,
 	.min_llcc_ib = 800000,
 	.min_dram_ib = 800000,
