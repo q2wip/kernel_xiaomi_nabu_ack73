@@ -173,6 +173,20 @@
 		voltage-max-design-microvolt = <4400000>;
 	};
 
+	/*
+	 * Xiaomi Pad 5 keyboard cover MCU control. The shared
+	 * keyboard_active/keyboard_suspend pinmux group stays owned by
+	 * usb_2_hsphy (bound as its default/sleep states), so do not reference it
+	 * here as a second pinctrl consumer.
+	 */
+	xiaomi_keyboard {
+		compatible = "xiaomi,keyboard";
+		xiaomi-keyboard,rst-gpio = <&tlmm 49 0x00>;
+		xiaomi-keyboard,in-irq-gpio = <&tlmm 41 0x2001>;
+		xiaomi-keyboard,vdd-gpio = <&tlmm 82 0x00>;
+		status = "okay";
+	};
+
 	bl_vddpos_5p5: bl-vddpos-regulator {
 		compatible = "regulator-fixed";
 		regulator-name = "bl_vddpos_5p5";

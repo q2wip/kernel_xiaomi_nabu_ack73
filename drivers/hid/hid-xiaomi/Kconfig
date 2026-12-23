@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config HID_XIAOMI
+	tristate "Xiaomi HID support"
+	help
+	  Generic HID support for Xiaomi devices. This is selected by the
+	  Xiaomi keyboard/mouse drivers below.
+
+config XIAOMI_KEYBOARD
+	tristate "Xiaomi Keyboard cover support (HID)"
+	depends on GPIOLIB
+	depends on USB_HID
+	depends on DRM_MI_NOTIFIER
+	select HID_XIAOMI
+	help
+	  Platform control driver for the Xiaomi Pad 5 keyboard cover
+	  (xiaomi_keyboard.ko) together with its USB HID glue
+	  (hid-xiaomi-keyboard.ko). The platform driver controls the
+	  keyboard MCU power/reset GPIOs and gates the matching HID device
+	  through hid-xiaomi-keyboard.
+
+	  Say M here to build both parts as modules.
+
+config XIAOMI_MOUSE
+	tristate "Xiaomi Mi Silent Mouse HID fixup"
+	select HID_XIAOMI
+	help
+	  HID report descriptor fixup for the Xiaomi Mi Dual Mode Wireless
+	  Mouse Silent Edition (hid-xiaomi-mouse.ko).
+
+	  Say M here to build it as a module.
