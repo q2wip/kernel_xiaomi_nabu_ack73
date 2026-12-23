@@ -860,14 +860,14 @@
 
 &remoteproc_adsp {
 	status = "okay";
-	firmware-name = "qcom/sm8150/xiaomi/nabu/adsp.mbn";
+	firmware-name = "qcom/sm8150/xiaomi/nabu/adsp.mdt";
 	qcom,no-auto-boot;
 };
 
 /* gbos-nabu: DSP dei sensori (accelerometro LSM6DSO & co.), firmware slpi_nb dalla ROM Xiaomi */
 &remoteproc_slpi {
 	status = "okay";
-	firmware-name = "qcom/sm8150/xiaomi/nabu/slpi.mbn";
+	firmware-name = "qcom/sm8150/xiaomi/nabu/slpi_nb.mdt";
 	qcom,no-auto-boot;
 
 	/*
@@ -886,13 +886,13 @@
 
 &remoteproc_cdsp {
 	status = "okay";
-	firmware-name = "qcom/sm8150/xiaomi/nabu/cdsp.mbn";
+	firmware-name = "qcom/sm8150/xiaomi/nabu/cdsp.mdt";
 	qcom,no-auto-boot;
 };
 
 &remoteproc_mpss {
 	status = "okay";
-	firmware-name = "qcom/sm8150/xiaomi/nabu/modem.mbn";
+	firmware-name = "qcom/sm8150/xiaomi/nabu/modem.mdt";
 	qcom,no-auto-boot;
 };
 

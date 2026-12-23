@@ -93,6 +93,6 @@
 };
 
 &venus {
-	firmware-name = "qcom/sm8150/xiaomi/nabu/venus.mbn";
+	firmware-name = "qcom/sm8150/xiaomi/nabu/venus.mdt";
 	status = "okay";
 };
