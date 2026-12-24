@@ -124,6 +124,23 @@ fwnode_remove:
 	return ret;
 }
 
+static int qcom_pmic_typec_resume(struct device *dev)
+{
+	struct pmic_typec *tcpm = dev_get_drvdata(dev);
+
+	if (!tcpm || IS_ERR_OR_NULL(tcpm->tcpm_port))
+		return 0;
+
+	tcpm_vbus_change(tcpm->tcpm_port);
+	tcpm_cc_change(tcpm->tcpm_port);
+	dev_info(dev, "pmic typec resume resync\n");
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(qcom_pmic_typec_pm_ops, NULL,
+				qcom_pmic_typec_resume);
+
 static void qcom_pmic_typec_remove(struct platform_device *pdev)
 {
 	struct pmic_typec *tcpm = platform_get_drvdata(pdev);
@@ -155,6 +172,7 @@ static struct platform_driver qcom_pmic_typec_driver = {
 	.driver = {
 		.name = "qcom,pmic-typec",
 		.of_match_table = qcom_pmic_typec_table,
+		.pm = pm_sleep_ptr(&qcom_pmic_typec_pm_ops),
 	},
 	.probe = qcom_pmic_typec_probe,
 	.remove = qcom_pmic_typec_remove,

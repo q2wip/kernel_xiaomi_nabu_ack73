@@ -86,8 +86,11 @@ struct dwc3_qcom {
 	struct notifier_block	host_nb;
 
 	enum usb_dr_mode	mode;
+	enum usb_role		role;
+	bool			role_set;
 	bool			is_suspended;
 	bool			pm_suspended;
+	spinlock_t		role_lock;
 	struct icc_path		*icc_path_ddr;
 	struct icc_path		*icc_path_apps;
 };
@@ -204,6 +207,29 @@ static int dwc3_qcom_register_extcon(struct dwc3_qcom *qcom)
 
 	return 0;
 }
+
+static void dwc3_qcom_legacy_set_role(struct dwc3 *dwc, enum usb_role role)
+{
+	struct dwc3_qcom *qcom = dev_get_drvdata(dwc->dev->parent);
+	unsigned long flags;
+
+	if (!qcom)
+		return;
+
+	spin_lock_irqsave(&qcom->role_lock, flags);
+	qcom->role = role;
+	qcom->role_set = true;
+	if (!qcom->is_suspended && !qcom->pm_suspended)
+		dwc3_qcom_vbus_override_enable(qcom, role == USB_ROLE_DEVICE);
+	spin_unlock_irqrestore(&qcom->role_lock, flags);
+
+	dev_info(dwc->dev, "usb role %d -> vbus_override %d\n",
+		 role, role == USB_ROLE_DEVICE);
+}
+
+static const struct dwc3_glue_ops dwc3_qcom_legacy_glue_ops = {
+	.pre_set_role	= dwc3_qcom_legacy_set_role,
+};
 
 static int dwc3_qcom_interconnect_enable(struct dwc3_qcom *qcom)
 {
@@ -427,9 +453,19 @@ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
 {
 	u32 val;
 	int i, ret;
+	unsigned long flags;
 
-	if (qcom->is_suspended)
+	/*
+	 * Mark suspended before touching clocks so a concurrent role switch
+	 * cannot write QSCRATCH while clocks are being disabled.
+	 */
+	spin_lock_irqsave(&qcom->role_lock, flags);
+	if (qcom->is_suspended) {
+		spin_unlock_irqrestore(&qcom->role_lock, flags);
 		return 0;
+	}
+	qcom->is_suspended = true;
+	spin_unlock_irqrestore(&qcom->role_lock, flags);
 
 	for (i = 0; i < qcom->num_ports; i++) {
 		val = readl(qcom->qscratch_base + pwr_evnt_irq_stat_reg[i]);
@@ -454,8 +490,6 @@ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
 		dwc3_qcom_enable_interrupts(qcom);
 	}
 
-	qcom->is_suspended = true;
-
 	return 0;
 }
 
@@ -463,8 +497,13 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
 {
 	int ret;
 	int i;
+	unsigned long flags;
+	bool suspended;
 
-	if (!qcom->is_suspended)
+	spin_lock_irqsave(&qcom->role_lock, flags);
+	suspended = qcom->is_suspended;
+	spin_unlock_irqrestore(&qcom->role_lock, flags);
+	if (!suspended)
 		return 0;
 
 	if (dwc3_qcom_is_host(qcom) && wakeup)
@@ -489,8 +528,6 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
 				  pwr_evnt_irq_stat_reg[i],
 				  PWR_EVNT_LPM_IN_L2_MASK | PWR_EVNT_LPM_OUT_L2_MASK);
 	}
-
-	qcom->is_suspended = false;
 
 	return 0;
 }
@@ -735,6 +772,7 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	struct device_node	*np = pdev->dev.of_node;
 	struct device		*dev = &pdev->dev;
 	struct dwc3_qcom	*qcom;
+	struct dwc3		*dwc;
 	int			ret, i;
 	bool			ignore_pipe_clk;
 	bool			wakeup_source;
@@ -745,6 +783,7 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, qcom);
 	qcom->dev = &pdev->dev;
+	spin_lock_init(&qcom->role_lock);
 
 	qcom->resets = devm_reset_control_array_get_optional_exclusive(dev);
 	if (IS_ERR(qcom->resets)) {
@@ -803,7 +842,22 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	if (ret)
 		goto depopulate;
 
+	/*
+	 * DWC3 core may not have probed yet. Pass the glue ops through
+	 * platform_data so the core can pick them up when it probes, and also
+	 * assign them directly if the core is already bound.
+	 */
+	qcom->dwc3->dev.platform_data = (void *)&dwc3_qcom_legacy_glue_ops;
+	dwc = platform_get_drvdata(qcom->dwc3);
+	if (dwc)
+		dwc->glue_ops = &dwc3_qcom_legacy_glue_ops;
+
 	qcom->mode = usb_get_dr_mode(&qcom->dwc3->dev);
+	if (qcom->mode == USB_DR_MODE_HOST)
+		qcom->role = USB_ROLE_HOST;
+	else
+		qcom->role = USB_ROLE_DEVICE;
+	qcom->role_set = true;
 
 	/* enable vbus override for device mode */
 	if (qcom->mode != USB_DR_MODE_HOST)
@@ -867,13 +921,16 @@ static int __maybe_unused dwc3_qcom_pm_suspend(struct device *dev)
 {
 	struct dwc3_qcom *qcom = dev_get_drvdata(dev);
 	bool wakeup = device_may_wakeup(dev);
+	unsigned long flags;
 	int ret;
 
 	ret = dwc3_qcom_suspend(qcom, wakeup);
 	if (ret)
 		return ret;
 
+	spin_lock_irqsave(&qcom->role_lock, flags);
 	qcom->pm_suspended = true;
+	spin_unlock_irqrestore(&qcom->role_lock, flags);
 
 	return 0;
 }
@@ -882,13 +939,20 @@ static int __maybe_unused dwc3_qcom_pm_resume(struct device *dev)
 {
 	struct dwc3_qcom *qcom = dev_get_drvdata(dev);
 	bool wakeup = device_may_wakeup(dev);
+	unsigned long flags;
 	int ret;
 
 	ret = dwc3_qcom_resume(qcom, wakeup);
 	if (ret)
 		return ret;
 
+	spin_lock_irqsave(&qcom->role_lock, flags);
+	qcom->is_suspended = false;
 	qcom->pm_suspended = false;
+	if (qcom->role_set)
+		dwc3_qcom_vbus_override_enable(qcom,
+					       qcom->role == USB_ROLE_DEVICE);
+	spin_unlock_irqrestore(&qcom->role_lock, flags);
 
 	return 0;
 }
@@ -903,8 +967,21 @@ static int __maybe_unused dwc3_qcom_runtime_suspend(struct device *dev)
 static int __maybe_unused dwc3_qcom_runtime_resume(struct device *dev)
 {
 	struct dwc3_qcom *qcom = dev_get_drvdata(dev);
+	unsigned long flags;
+	int ret;
 
-	return dwc3_qcom_resume(qcom, true);
+	ret = dwc3_qcom_resume(qcom, true);
+	if (ret)
+		return ret;
+
+	spin_lock_irqsave(&qcom->role_lock, flags);
+	qcom->is_suspended = false;
+	if (qcom->role_set)
+		dwc3_qcom_vbus_override_enable(qcom,
+					       qcom->role == USB_ROLE_DEVICE);
+	spin_unlock_irqrestore(&qcom->role_lock, flags);
+
+	return 0;
 }
 
 static const struct dev_pm_ops dwc3_qcom_dev_pm_ops = {
