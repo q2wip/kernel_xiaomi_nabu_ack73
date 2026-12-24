@@ -306,6 +306,8 @@ struct fastrpc_channel_ctx {
 	int sesscount;
 	int vmcount;
 	struct qcom_scm_vmperm vmperms[FASTRPC_MAX_VMIDS];
+	struct resource sdsp_mem_res;
+	bool sdsp_mem_assigned;
 	struct rpmsg_device *rpdev;
 	struct fastrpc_session_ctx session[FASTRPC_MAX_SESSIONS];
 	spinlock_t lock;
@@ -1330,6 +1332,15 @@ static inline int fastrpc_wait_for_response(struct fastrpc_invoke_ctx *ctx,
 	if (kernel) {
 		if (!wait_for_completion_timeout(&ctx->work, 10 * HZ))
 			err = -ETIMEDOUT;
+	} else if (ctx->fl->cctx->domain_id == SDSP_DOMAIN_ID &&
+		   of_machine_is_compatible("xiaomi,nabu")) {
+		/*
+		 * The sensor listener can wait across suspend. Let the freezer
+		 * preserve its outstanding RPC instead of restarting the ioctl
+		 * and sending a second request to the DSP on thaw.
+		 */
+		err = wait_for_completion_state(&ctx->work,
+						TASK_INTERRUPTIBLE | TASK_FREEZABLE);
 	} else {
 		err = wait_for_completion_interruptible(&ctx->work);
 	}
@@ -2538,6 +2549,31 @@ static const struct of_device_id fastrpc_poll_supported_machines[] __maybe_unuse
 	{},
 };
 
+static void fastrpc_sdsp_unassign_mem(struct device *dev,
+				      struct fastrpc_channel_ctx *cctx)
+{
+	struct qcom_scm_vmperm dst_perms = {
+		.vmid = QCOM_SCM_VMID_HLOS,
+		.perm = QCOM_SCM_PERM_RWX,
+	};
+	u64 src_perms = 0;
+	int err, i;
+
+	if (!cctx->sdsp_mem_assigned || !cctx->vmcount)
+		return;
+
+	for (i = 0; i < cctx->vmcount; i++)
+		src_perms |= BIT(cctx->vmperms[i].vmid);
+
+	err = qcom_scm_assign_mem(cctx->sdsp_mem_res.start,
+				  resource_size(&cctx->sdsp_mem_res),
+				  &src_perms, &dst_perms, 1);
+	if (err)
+		dev_err(dev, "Failed to unassign SDSP memory back to HLOS: %d\n", err);
+	else
+		cctx->sdsp_mem_assigned = false;
+}
+
 static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 {
 	struct device *rdev = &rpdev->dev;
@@ -2597,6 +2633,8 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 				    data->vmperms, data->vmcount);
 			if (err)
 				goto err_free_data;
+			data->sdsp_mem_res = res;
+			data->sdsp_mem_assigned = true;
 		}
 
 	}
@@ -2660,6 +2698,7 @@ err_deregister_fdev:
 		misc_deregister(&data->secure_fdevice->miscdev);
 
 err_free_data:
+	fastrpc_sdsp_unassign_mem(rdev, data);
 	kfree(data);
 	return err;
 }
@@ -2701,6 +2740,8 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 
 	if (cctx->remote_heap)
 		fastrpc_buf_free(cctx->remote_heap);
+
+	fastrpc_sdsp_unassign_mem(&rpdev->dev, cctx);
 
 	of_platform_depopulate(&rpdev->dev);
 

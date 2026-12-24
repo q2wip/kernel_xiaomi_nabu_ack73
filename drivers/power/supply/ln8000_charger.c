@@ -324,6 +324,7 @@ struct ln8000_info {
     bool volt_qual;             /* all voltages are qualified */
     bool usb_present;           /* usb plugged (present) */
     bool chg_en;                /* charging enavbled */
+    bool suspended;             /* device is suspended; defer I2C work */
     bool rcp_en;                /* reverse current protection enabled */
     int vbat_ovp_alarm_th;      /* vbat ovp alarm threshold */
     int vin_ovp_alarm_th;       /* vin ovp alarm threshold */
@@ -1016,6 +1017,9 @@ static void psy_chg_get_ti_alarm_status(struct work_struct *work)
     bool bus_ovp, bus_ocp, bat_ovp;
     u8 val[4];
 
+    if (READ_ONCE(info->suspended))
+        return;
+
     ln8000_check_status(info);
     ln8000_get_adc_data(info, LN8000_ADC_CH_VIN, &info->vbus_uV);
     ln8000_get_adc_data(info, LN8000_ADC_CH_IIN, &info->iin_uA);
@@ -1050,7 +1054,7 @@ static void psy_chg_get_ti_alarm_status(struct work_struct *work)
             v_offset / 1000);
     dev_dbg(&info->client->dev, "st:0x%x:0x%x:0x%x:0x%x\n", val[0], val[1], val[2], val[3]);
 
-    if (info->chg_en)
+    if (info->chg_en && !READ_ONCE(info->suspended))
         schedule_delayed_work(&info->charge_work, msecs_to_jiffies(1000));
 
     return;
@@ -1538,7 +1542,8 @@ static int ln8000_notifier_call(struct notifier_block *nb,
         if (chip->usb_present) {
             msleep(100);
             psy_chg_set_charging_enable(chip, true);
-            schedule_delayed_work(&chip->charge_work, msecs_to_jiffies(0));
+            if (!READ_ONCE(chip->suspended))
+                schedule_delayed_work(&chip->charge_work, msecs_to_jiffies(0));
         }
         else {
             psy_chg_set_charging_enable(chip, false);
@@ -1682,6 +1687,12 @@ static void ln8000_remove(struct i2c_client *client)
 {
     struct ln8000_info *info = i2c_get_clientdata(client);
 
+    WRITE_ONCE(info->suspended, true);
+    if (info->typec_psy) {
+        cancel_delayed_work_sync(&info->charge_work);
+        cancel_delayed_work_sync(&info->status_changed_work);
+    }
+
     ln8000_change_opmode(info, LN8000_OPMODE_STANDBY);
 
     if (client->irq) {
@@ -1716,6 +1727,12 @@ static int ln8000_suspend(struct device *dev)
 {
     struct ln8000_info *info = dev_get_drvdata(dev);
 
+    WRITE_ONCE(info->suspended, true);
+    if (info->typec_psy) {
+        cancel_delayed_work_sync(&info->charge_work);
+        cancel_delayed_work_sync(&info->status_changed_work);
+    }
+
     if (device_may_wakeup(dev) && info->client->irq)
         enable_irq_wake(info->client->irq);
 
@@ -1732,6 +1749,10 @@ static int ln8000_resume(struct device *dev)
         disable_irq_wake(info->client->irq);
 
     ln8000_irq_sleep(info, 0);
+
+    WRITE_ONCE(info->suspended, false);
+    if (info->typec_psy && info->chg_en)
+        schedule_delayed_work(&info->charge_work, msecs_to_jiffies(1000));
 
     return 0;
 }
