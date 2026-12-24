@@ -75,3 +75,4 @@ obj-$(CONFIG_INTEL_SSEI)	+= issei/
 obj-$(CONFIG_PKVM_SMC_FILTER)	+= pkvm-smc/
 obj-$(CONFIG_PKVM_IOMMU_TEMPLATE) += pkvm-iommu-temp/
 obj-$(CONFIG_PEN_DOCK)		+= pen_dock.o
+obj-$(CONFIG_NABU_RPMB)		+= nabu_rpmb.o

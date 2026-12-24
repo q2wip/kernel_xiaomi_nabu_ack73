@@ -62,8 +62,8 @@ config QCOM_TZMEM_MODE_SHMBRIDGE
 endchoice
 
 config QCOM_QSEECOM
-	bool "Qualcomm QSEECOM interface driver"
-	depends on QCOM_SCM=y
+	tristate "Qualcomm QSEECOM interface driver"
+	depends on QCOM_SCM
 	select AUXILIARY_BUS
 	help
 	  Various Qualcomm SoCs have a Secure Execution Environment (SEE) running
@@ -80,7 +80,7 @@ config QCOM_QSEECOM
 
 config QCOM_QSEECOM_UEFISECAPP
 	bool "Qualcomm SEE UEFI Secure App client driver"
-	depends on QCOM_QSEECOM
+	depends on QCOM_QSEECOM=y
 	depends on EFI
 	help
 	  Various Qualcomm SoCs do not allow direct access to EFI variables.

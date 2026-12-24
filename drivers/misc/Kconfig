@@ -621,4 +621,11 @@ config PEN_DOCK
 	help
 	  Hall sensors detecting the stylus parked on the Xiaomi Pad 5.
 
+config NABU_RPMB
+	tristate "Nabu UFS RPMB adapter for QTI TEE services"
+	depends on SCSI_UFSHCD
+	help
+	  Rebuilds safe UFS WLUN RPMB requests for the legacy qseecomd daemon
+	  on Xiaomi Pad 5 (nabu).
+
 endmenu
