@@ -11,6 +11,7 @@
 #include <linux/list.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of_address.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -2549,6 +2550,58 @@ static const struct of_device_id fastrpc_poll_supported_machines[] __maybe_unuse
 	{},
 };
 
+static DEFINE_MUTEX(fastrpc_sdsp_mem_lock);
+static struct resource fastrpc_sdsp_mem_res;
+static u64 fastrpc_sdsp_mem_vmids;
+static bool fastrpc_sdsp_mem_assigned;
+
+static u64 fastrpc_vmids_mask(const struct qcom_scm_vmperm *vmperms, int vmcount)
+{
+	u64 mask = 0;
+	int i;
+
+	for (i = 0; i < vmcount; i++)
+		mask |= BIT_ULL(vmperms[i].vmid);
+
+	return mask;
+}
+
+static int fastrpc_sdsp_assign_mem(struct device *dev,
+				   struct fastrpc_channel_ctx *cctx,
+				   const struct resource *res)
+{
+	u64 src_perms = BIT_ULL(QCOM_SCM_VMID_HLOS);
+	u64 dst_vmids = fastrpc_vmids_mask(cctx->vmperms, cctx->vmcount);
+	int err = 0;
+
+	if (!cctx->vmcount)
+		return 0;
+
+	mutex_lock(&fastrpc_sdsp_mem_lock);
+	if (fastrpc_sdsp_mem_assigned &&
+	    fastrpc_sdsp_mem_res.start == res->start &&
+	    fastrpc_sdsp_mem_res.end == res->end &&
+	    fastrpc_sdsp_mem_vmids == dst_vmids) {
+		cctx->sdsp_mem_res = *res;
+		cctx->sdsp_mem_assigned = true;
+		dev_info(dev, "Reusing already assigned SDSP reserved memory\n");
+		goto out;
+	}
+
+	err = qcom_scm_assign_mem(res->start, resource_size(res), &src_perms,
+				  cctx->vmperms, cctx->vmcount);
+	if (!err) {
+		cctx->sdsp_mem_res = *res;
+		cctx->sdsp_mem_assigned = true;
+		fastrpc_sdsp_mem_res = *res;
+		fastrpc_sdsp_mem_vmids = dst_vmids;
+		fastrpc_sdsp_mem_assigned = true;
+	}
+out:
+	mutex_unlock(&fastrpc_sdsp_mem_lock);
+	return err;
+}
+
 static void fastrpc_sdsp_unassign_mem(struct device *dev,
 				      struct fastrpc_channel_ctx *cctx)
 {
@@ -2556,22 +2609,26 @@ static void fastrpc_sdsp_unassign_mem(struct device *dev,
 		.vmid = QCOM_SCM_VMID_HLOS,
 		.perm = QCOM_SCM_PERM_RWX,
 	};
-	u64 src_perms = 0;
-	int err, i;
+	u64 src_perms;
+	int err;
 
 	if (!cctx->sdsp_mem_assigned || !cctx->vmcount)
 		return;
 
-	for (i = 0; i < cctx->vmcount; i++)
-		src_perms |= BIT(cctx->vmperms[i].vmid);
+	src_perms = fastrpc_vmids_mask(cctx->vmperms, cctx->vmcount);
 
+	mutex_lock(&fastrpc_sdsp_mem_lock);
 	err = qcom_scm_assign_mem(cctx->sdsp_mem_res.start,
 				  resource_size(&cctx->sdsp_mem_res),
 				  &src_perms, &dst_perms, 1);
 	if (err)
-		dev_err(dev, "Failed to unassign SDSP memory back to HLOS: %d\n", err);
+		dev_warn(dev,
+			 "Failed to unassign SDSP memory back to HLOS (%d); keeping assignment state across SSR\n",
+			 err);
 	else
-		cctx->sdsp_mem_assigned = false;
+		fastrpc_sdsp_mem_assigned = false;
+	cctx->sdsp_mem_assigned = false;
+	mutex_unlock(&fastrpc_sdsp_mem_lock);
 }
 
 static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
@@ -2623,20 +2680,13 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 
 	if (domain_id == SDSP_DOMAIN_ID) {
 		struct resource res;
-		u64 src_perms;
 
 		err = of_reserved_mem_region_to_resource(rdev->of_node, 0, &res);
 		if (!err) {
-			src_perms = BIT(QCOM_SCM_VMID_HLOS);
-
-			err = qcom_scm_assign_mem(res.start, resource_size(&res), &src_perms,
-				    data->vmperms, data->vmcount);
+			err = fastrpc_sdsp_assign_mem(rdev, data, &res);
 			if (err)
 				goto err_free_data;
-			data->sdsp_mem_res = res;
-			data->sdsp_mem_assigned = true;
 		}
-
 	}
 
 	secure_dsp = !(of_property_read_bool(rdev->of_node, "qcom,non-secure-domain"));
