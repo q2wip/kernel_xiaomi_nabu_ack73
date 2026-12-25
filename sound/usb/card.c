@@ -744,6 +744,7 @@ static int snd_usb_audio_create(struct usb_interface *intf,
 	struct snd_card *card;
 	struct snd_usb_audio *chip;
 	int err;
+	int card_idx;
 	char component[14];
 
 	*rchip = NULL;
@@ -760,7 +761,24 @@ static int snd_usb_audio_create(struct usb_interface *intf,
 		return -ENXIO;
 	}
 
-	err = snd_card_new(&intf->dev, index[idx], id[idx], THIS_MODULE,
+	card_idx = index[idx];
+
+	if (card_idx < 0) {
+		/*
+		 * Keep card 0 for the platform sound card: Android primary
+		 * audio HAL and the early mixer setup expect it there.
+		 */
+		for (card_idx = 1; card_idx < SNDRV_CARDS; card_idx++) {
+			if (!snd_card_locked(card_idx))
+				break;
+		}
+		if (card_idx >= SNDRV_CARDS) {
+			dev_err(&dev->dev, "no free ALSA card index >= 1\n");
+			return -ENODEV;
+		}
+	}
+
+	err = snd_card_new(&intf->dev, card_idx, id[idx], THIS_MODULE,
 			   sizeof(*chip), &card);
 	if (err < 0) {
 		dev_err(&dev->dev, "cannot create card instance %d\n", idx);
