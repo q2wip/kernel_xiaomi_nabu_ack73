@@ -403,20 +403,33 @@ EXPORT_SYMBOL(cam_mem_mgr_cache_ops);
 
 static struct dma_buf *cam_mem_util_alloc_from_heap(size_t len, unsigned int flags)
 {
-	static const char * const heap_names[] = {
-		"qcom,system", "system", "linux,cma"
+	/* Match ACK 7.3 drivers/dma-buf/heaps/system_heap.c ("system", "system-uncached") */
+	static const char * const cached_heaps[] = {
+		"system", "qcom,system", "system-uncached", "linux,cma"
 	};
+	static const char * const uncached_heaps[] = {
+		"system-uncached", "system", "qcom,system", "linux,cma"
+	};
+	const char * const *heap_names;
 	struct dma_heap *heap = NULL;
 	struct dma_buf *dmabuf;
 	size_t alloc_len = PAGE_ALIGN(len);
-	int i;
+	int i, num_heaps;
 
 	if (flags & CAM_DMA_HEAP_FLAG_SECURE) {
 		CAM_ERR(CAM_MEM, "Protected/secure camera heap unsupported on ACK 7.3");
 		return ERR_PTR(-EOPNOTSUPP);
 	}
 
-	for (i = 0; i < ARRAY_SIZE(heap_names); i++) {
+	if (flags & CAM_DMA_HEAP_FLAG_CACHED) {
+		heap_names = cached_heaps;
+		num_heaps = ARRAY_SIZE(cached_heaps);
+	} else {
+		heap_names = uncached_heaps;
+		num_heaps = ARRAY_SIZE(uncached_heaps);
+	}
+
+	for (i = 0; i < num_heaps; i++) {
 		heap = dma_heap_find(heap_names[i]);
 		if (heap)
 			break;

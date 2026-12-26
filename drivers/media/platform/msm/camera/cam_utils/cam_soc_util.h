@@ -209,6 +209,7 @@ struct cam_hw_soc_info {
 	uint32_t                        clk_level_override;
 	bool                            clk_control_enable;
 	bool                            cam_cx_ipeak_enable;
+	bool                            pm_runtime_enabled;
 	int32_t                         cam_cx_ipeak_bit;
 
 	void                           *soc_private;

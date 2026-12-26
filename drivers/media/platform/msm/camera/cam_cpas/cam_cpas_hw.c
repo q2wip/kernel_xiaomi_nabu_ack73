@@ -160,8 +160,13 @@ static int cam_cpas_util_register_bus_client(
 	const char *client_name = NULL;
 	struct icc_path *path = NULL;
 
-	if (of_property_read_string(dev_node, "qcom,msm-bus,name", &client_name))
-		client_name = dev_node ? dev_node->name : "cam_cpas_bus";
+	bool is_axi_child = (soc_info && soc_info->dev &&
+		dev_node != soc_info->dev->of_node);
+
+	if (of_property_read_string(dev_node, "qcom,icc-path-name", &client_name) &&
+	    of_property_read_string(dev_node, "qcom,msm-bus,name", &client_name))
+		client_name = is_axi_child ?
+			(dev_node ? dev_node->name : "cam_cpas_bus") : "cam_ahb";
 
 	if (soc_info && soc_info->dev) {
 		path = of_icc_get(soc_info->dev, client_name);
@@ -170,7 +175,7 @@ static int cam_cpas_util_register_bus_client(
 	}
 
 	bus_client->icc_path = path;
-	bus_client->dyn_vote = of_property_read_bool(dev_node,
+	bus_client->dyn_vote = is_axi_child || of_property_read_bool(dev_node,
 		"qcom,msm-bus-vector-dyn-vote");
 	bus_client->num_usecases = bus_client->dyn_vote ? 2 :
 		ARRAY_SIZE(cam_cpas_ahb_level_kbps);

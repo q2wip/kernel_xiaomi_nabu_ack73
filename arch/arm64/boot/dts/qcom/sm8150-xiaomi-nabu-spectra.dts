@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Xiaomi Pad 5 (nabu) ACK 7.3 + QTI Spectra/CamX ISP integration DTS.
+ *
+ * Includes the unmodified base 7.3 sm8150-xiaomi-nabu.dts, disables all
+ * conflicting mainline CAMSS / CCI / I2C sensor / VANA fixed-regulator nodes,
+ * and brings in the QTI Spectra SoC + nabu sensor device tree nodes.
+ *
+ * Notice: camera_vdig_1p2 (pm8150l_gpios 3) and camera_rear_vaf_2p8 (tlmm 29)
+ * from sm8150-xiaomi-nabu-camera.dtsi are retained and reused by QTI Spectra.
+ * camera_rear_vana_3p0 (tlmm 11) and camera_front_vana_3p0 (tlmm 31) are
+ * disabled so QTI cam_sensor directly owns those VANA enable GPIOs without
+ * -EBUSY conflict.
+ */
+
+#include "sm8150-xiaomi-nabu.dts"
+
+/* Disable mainline CAMSS / CCI / sensor nodes to prevent MMIO/IRQ/SID/GPIO collision */
+&camss {
+	status = "disabled";
+};
+
+&cci0 {
+	status = "disabled";
+};
+
+&cci1 {
+	status = "disabled";
+};
+
+&ov13b10 {
+	status = "disabled";
+};
+
+&ov8856 {
+	status = "disabled";
+};
+
+&cn3927 {
+	status = "disabled";
+};
+
+/* Free tlmm 11 and tlmm 31 for QTI cam-sensor gpio-vana sequencing */
+&camera_rear_vana_3p0 {
+	status = "disabled";
+};
+
+&camera_front_vana_3p0 {
+	status = "disabled";
+};
+
+/* QTI Spectra/CamX SoC subsystem and nabu sensor bindings */
+#include "sm8150-camera-ack73.dtsi"
+#include "nabu-camera-sensor-ack73.dtsi"

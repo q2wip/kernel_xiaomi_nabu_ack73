@@ -1,3 +1,4 @@
+#include <linux/pm_runtime.h>
 #include <linux/pinctrl/consumer.h>
 /* Copyright (c) 2015-2019, The Linux Foundation. All rights reserved.
  *
@@ -1533,6 +1534,11 @@ int cam_soc_util_request_platform_resource(
 	if (soc_info->clk_control_enable)
 		cam_soc_util_create_clk_lvl_debugfs(soc_info);
 
+	if (soc_info->dev->pm_domain && !soc_info->pm_runtime_enabled) {
+		pm_runtime_enable(soc_info->dev);
+		soc_info->pm_runtime_enabled = true;
+	}
+
 	return rc;
 
 put_clk:
@@ -1620,6 +1626,11 @@ int cam_soc_util_release_platform_resource(struct cam_hw_soc_info *soc_info)
 	if (soc_info->clk_control_enable)
 		cam_soc_util_remove_clk_lvl_debugfs(soc_info);
 
+	if (soc_info->pm_runtime_enabled) {
+		pm_runtime_disable(soc_info->dev);
+		soc_info->pm_runtime_enabled = false;
+	}
+
 	return 0;
 }
 
@@ -1631,10 +1642,18 @@ int cam_soc_util_enable_platform_resource(struct cam_hw_soc_info *soc_info,
 	if (!soc_info)
 		return -EINVAL;
 
+	if (soc_info->pm_runtime_enabled) {
+		rc = pm_runtime_resume_and_get(soc_info->dev);
+		if (rc < 0) {
+			CAM_ERR(CAM_UTIL, "pm_runtime_resume_and_get failed rc=%d", rc);
+			return rc;
+		}
+	}
+
 	rc = cam_soc_util_regulator_enable_default(soc_info);
 	if (rc) {
 		CAM_ERR(CAM_UTIL, "Regulators enable failed");
-		return rc;
+		goto put_pm_runtime;
 	}
 
 	if (enable_clocks) {
@@ -1671,6 +1690,9 @@ disable_clk:
 disable_regulator:
 	cam_soc_util_regulator_disable_default(soc_info);
 
+put_pm_runtime:
+	if (soc_info->pm_runtime_enabled)
+		pm_runtime_put_sync(soc_info->dev);
 
 	return rc;
 }
@@ -1695,6 +1717,9 @@ int cam_soc_util_disable_platform_resource(struct cam_hw_soc_info *soc_info,
 		soc_info->pinctrl_info.gpio_state_suspend)
 		rc = pinctrl_select_state(soc_info->pinctrl_info.pinctrl,
 			soc_info->pinctrl_info.gpio_state_suspend);
+
+	if (soc_info->pm_runtime_enabled)
+		pm_runtime_put_sync(soc_info->dev);
 
 	return rc;
 }
