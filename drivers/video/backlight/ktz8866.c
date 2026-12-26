@@ -42,6 +42,8 @@
 #define BL_EN_BIT BIT(6)
 #define LCD_BIAS_EN 0x9F
 #define PWM_HYST 0x5
+/* Minimum on-state brightness (matches framework minimum slider level). */
+#define MIN_ON_BRIGHTNESS 11
 
 struct ktz8866 {
 	struct i2c_client *client;
@@ -263,7 +265,17 @@ static unsigned int ktz8866_map(unsigned int b)
 static int ktz8866_backlight_update_status(struct backlight_device *backlight_dev)
 {
 	struct ktz8866 *ktz = bl_get_data(backlight_dev);
-	unsigned int brightness = ktz8866_map(backlight_get_brightness(backlight_dev));
+	int raw_brightness = backlight_get_brightness(backlight_dev);
+	unsigned int brightness;
+
+	/*
+	 * Keep the panel lit when userspace writes brightness 0 while the display
+	 * is still ON (minimum slider position). Blanking still comes through
+	 * backlight_is_blank() and maps to 0 below.
+	 */
+	if (!backlight_is_blank(backlight_dev) && raw_brightness < MIN_ON_BRIGHTNESS)
+		raw_brightness = MIN_ON_BRIGHTNESS;
+	brightness = ktz8866_map(raw_brightness);
 
 	if (!ktz->led_on && brightness > 0) {
 		ktz8866_update_bits(ktz, BL_EN, BL_EN_BIT, BL_EN_BIT);
