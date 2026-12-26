@@ -182,8 +182,12 @@ camera-y := \
 	cam_sync/cam_sync.o \
 	cam_sync/cam_sync_util.o \
 	cam_utils/cam_common_util.o \
+	cam_utils/cam_debug_util.o \
 	cam_utils/cam_cx_ipeak.o \
 	cam_utils/cam_io_util.o \
 	cam_utils/cam_packet_util.o \
 	cam_utils/cam_soc_util.o \
 	cam_utils/cam_trace.o
+
+# 4.14 Spectra UAPI/internal structs use legacy [1] fake flexible arrays
+ccflags-y += -fno-sanitize=bounds -fstrict-flex-arrays=0

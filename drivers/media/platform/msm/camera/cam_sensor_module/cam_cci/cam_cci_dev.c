@@ -495,12 +495,8 @@ static int cam_cci_assign_fops(void)
 		sd = g_cci_subdev[i];
 		if (!sd)
 			return 0;
-		if (!(sd->devnode)) {
-			CAM_ERR(CAM_CCI,
-			"Invalid dev node:%pK offset: %d",
-			sd->devnode, i);
-			return -EINVAL;
-		}
+		if (!(sd->devnode))
+			continue;
 		if (sd->devnode->fops) {
 			cci_v4l2_subdev_fops = *sd->devnode->fops;
 			cci_v4l2_subdev_fops.unlocked_ioctl = cam_cci_subdev_fops_ioctl;

@@ -173,6 +173,7 @@ struct cam_hw_soc_info {
 	const char                     *dev_name;
 	const char                     *irq_name;
 	struct resource                *irq_line;
+	struct resource                 irq_res;
 	void                           *irq_data;
 
 	uint32_t                        num_mem_block;

@@ -27,8 +27,8 @@ static int cam_flash_prepare(struct cam_flash_ctrl *flash_ctrl,
 		flash_ctrl->soc_info.soc_private;
 
 	if (!(flash_ctrl->switch_trigger)) {
-		CAM_ERR(CAM_FLASH, "Invalid argument");
-		return -EINVAL;
+		flash_ctrl->is_regulator_enabled = regulator_enable;
+		return 0;
 	}
 
 	if (soc_private->is_wled_flash) {
@@ -194,10 +194,8 @@ int cam_flash_pmic_power_ops(struct cam_flash_ctrl *fctrl,
 {
 	int rc = 0;
 
-	if (!(fctrl->switch_trigger)) {
-		CAM_ERR(CAM_FLASH, "Invalid argument");
-		return -EINVAL;
-	}
+	if (!(fctrl->switch_trigger))
+		return 0;
 
 	if (regulator_enable) {
 		rc = cam_flash_prepare(fctrl, true);

@@ -7,6 +7,13 @@
 #include <linux/module.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
+#include <linux/delay.h>
+
+static int max_step = 99;
+module_param(max_step, int, 0444);
+static int step_delay_ms = 0;
+module_param(step_delay_ms, int, 0444);
+static int loaded_count;
 
 extern int __init cam_smmu_init_module(void);
 extern void __exit cam_smmu_exit_module(void);
@@ -81,11 +88,11 @@ struct cam_submod_entry {
 
 static const struct cam_submod_entry cam_submods[] = {
 	{ "cam_smmu",          cam_smmu_init_module,         cam_smmu_exit_module },
+	{ "cam_sync",          cam_sync_init,                cam_sync_exit },
+	{ "cam_req_mgr",       cam_req_mgr_init,             cam_req_mgr_exit },
 	{ "cam_cpas",          cam_cpas_dev_init_module,     cam_cpas_dev_exit_module },
 	{ "cam_cdm_intf",      cam_cdm_intf_init_module,     cam_cdm_intf_exit_module },
 	{ "cam_cdm_hw",        cam_hw_cdm_init_module,       cam_hw_cdm_exit_module },
-	{ "cam_sync",          cam_sync_init,                cam_sync_exit },
-	{ "cam_req_mgr",       cam_req_mgr_init,             cam_req_mgr_exit },
 	{ "cam_res_mgr",       cam_res_mgr_init,             cam_res_mgr_exit },
 	{ "cam_cci",           cam_cci_init_module,          cam_cci_exit_module },
 	{ "cam_csiphy",        cam_csiphy_init_module,       cam_csiphy_exit_module },
@@ -119,8 +126,12 @@ static int __init cam_spectra_init(void)
 {
 	int i, rc;
 
-	for (i = 0; i < ARRAY_SIZE(cam_submods); i++) {
+	for (i = 0; i < ARRAY_SIZE(cam_submods) && i < max_step; i++) {
+		pr_err("cam_spectra: STEP %d/%zu START %s\n", i, ARRAY_SIZE(cam_submods), cam_submods[i].name);
+		if (step_delay_ms > 0)
+			msleep(step_delay_ms);
 		rc = cam_submods[i].init();
+		pr_err("cam_spectra: STEP %d/%zu DONE %s rc=%d\n", i, ARRAY_SIZE(cam_submods), cam_submods[i].name, rc);
 		if (rc) {
 			pr_err("cam_spectra: %s init failed: %d\n",
 			       cam_submods[i].name, rc);
@@ -131,6 +142,7 @@ static int __init cam_spectra_init(void)
 			return rc;
 		}
 	}
+	loaded_count = i;
 	return 0;
 }
 
@@ -138,7 +150,7 @@ static void __exit cam_spectra_exit(void)
 {
 	int i;
 
-	for (i = ARRAY_SIZE(cam_submods) - 1; i >= 0; i--) {
+	for (i = loaded_count - 1; i >= 0; i--) {
 		if (cam_submods[i].exit)
 			cam_submods[i].exit();
 	}

@@ -1212,13 +1212,18 @@ int cam_soc_util_get_dt_properties(struct cam_hw_soc_info *soc_info)
 			soc_info->dev_name);
 		rc = 0;
 	} else {
-		soc_info->irq_line =
-			platform_get_resource_byname(soc_info->pdev,
-			IORESOURCE_IRQ, soc_info->irq_name);
-		if (!soc_info->irq_line) {
-			CAM_ERR(CAM_UTIL, "no irq resource");
-			rc = -ENODEV;
-			return rc;
+		{
+			int irq_num = platform_get_irq_byname(soc_info->pdev,
+				soc_info->irq_name);
+			if (irq_num < 0) {
+				CAM_ERR(CAM_UTIL, "no irq resource: %d", irq_num);
+				return irq_num;
+			}
+			soc_info->irq_res.start = irq_num;
+			soc_info->irq_res.end = irq_num;
+			soc_info->irq_res.flags = IORESOURCE_IRQ;
+			soc_info->irq_res.name = soc_info->irq_name;
+			soc_info->irq_line = &soc_info->irq_res;
 		}
 	}
 

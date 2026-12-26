@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include "sm8150-xiaomi-nabu-spectra.dts"
+#include "sm8150-npu-final-ack73.dtsi"
+
+&msm_npu {
+	status = "okay";
+};
+
+&remoteproc_cdsp {
+	glink-edge {
+		fastrpc {
+			compute-cb@1 { dma-coherent; };
+			compute-cb@2 { dma-coherent; };
+			compute-cb@3 { dma-coherent; };
+			compute-cb@4 { dma-coherent; };
+			compute-cb@5 { dma-coherent; };
+			compute-cb@6 { dma-coherent; };
+			compute-cb@7 { dma-coherent; };
+			compute-cb@8 { dma-coherent; };
+		};
+	};
+};

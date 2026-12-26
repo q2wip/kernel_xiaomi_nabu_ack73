@@ -1182,6 +1182,8 @@ int cam_smmu_alloc_firmware(int32_t smmu_hdl,
 			    resource_size(&r) >= firmware_len) {
 				icp_fw.fw_kva = memremap(r.start, firmware_len, MEMREMAP_WC);
 				if (icp_fw.fw_kva) {
+					memset(icp_fw.fw_kva, 0, firmware_len);
+					wmb();
 					icp_fw.fw_dma_hdl = (dma_addr_t)r.start;
 					icp_fw.is_memremap = true;
 				}
@@ -1614,6 +1616,7 @@ int cam_smmu_reserve_sec_heap(int32_t smmu_hdl,
 	}
 
 	secheap_buf = &iommu_cb_set.cb_info[idx].secheap_buf;
+	get_dma_buf(buf);
 	secheap_buf->buf = buf;
 	secheap_buf->attach = dma_buf_attach(secheap_buf->buf,
 		cam_smmu_get_dma_attach_dev(idx));

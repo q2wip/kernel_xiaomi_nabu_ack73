@@ -66,10 +66,8 @@
  * @fmt       :  Formatted string which needs to be print in the log
  *
  */
-static inline void cam_debug_log(unsigned int module_id, const char *func,
-				 const int line, const char *fmt, ...)
-{
-}
+void cam_debug_log(unsigned int module_id, const char *func,
+		   const int line, const char *fmt, ...);
 
 /*
  * cam_get_module_name()
@@ -78,10 +76,7 @@ static inline void cam_debug_log(unsigned int module_id, const char *func,
  *
  * @module_id :  Module ID which is using this function
  */
-static inline const char *cam_get_module_name(unsigned int module_id)
-{
-	return NULL;
-}
+const char *cam_get_module_name(unsigned int module_id);
 
 /*
  * CAM_ERR
