@@ -33,6 +33,8 @@ struct panel_info {
 	struct gpio_desc *reset_gpio;
 	struct backlight_device *backlight;
 	struct regulator *vddio;
+
+	int refresh_rate;
 };
 
 struct panel_desc {
@@ -51,6 +53,7 @@ struct panel_desc {
 
 	bool is_dual_dsi;
 	bool has_dcs_backlight;
+	bool has_pen_fps_sync;
 };
 
 static inline struct panel_info *to_panel_info(struct drm_panel *panel)
@@ -478,6 +481,23 @@ static int elish_csot_init_sequence(struct panel_info *pinfo)
 	return dsi_ctx.accum_err;
 }
 
+static void nabu_csot_write_pen_sync(struct panel_info *pinfo,
+				     struct mipi_dsi_multi_context *dsi_ctx,
+				     int refresh_rate)
+{
+	struct mipi_dsi_device *dsi0 = pinfo->dsi[0];
+	struct mipi_dsi_device *dsi1 = pinfo->dsi[1];
+
+	/* Vendor sync-pen command: FF 2A, 23 0C (60 Hz) / 23 0D (120 Hz), FF 10 */
+	mipi_dsi_dual_dcs_write_seq_multi(dsi_ctx, dsi0, dsi1, 0xff, 0x2a);
+	if (refresh_rate == 60)
+		mipi_dsi_dual_dcs_write_seq_multi(dsi_ctx, dsi0, dsi1, 0x23, 0x0c);
+	else
+		mipi_dsi_dual_dcs_write_seq_multi(dsi_ctx, dsi0, dsi1, 0x23, 0x0d);
+	usleep_range(1000, 1100);
+	mipi_dsi_dual_dcs_write_seq_multi(dsi_ctx, dsi0, dsi1, 0xff, 0x10);
+}
+
 static int nabu_csot_init_sequence(struct panel_info *pinfo)
 {
 	struct mipi_dsi_device *dsi0 = pinfo->dsi[0];
@@ -676,14 +696,11 @@ static int nabu_csot_init_sequence(struct panel_info *pinfo)
 
 	/*
 	 * Vendor enables DISPPARAM_DIMMING 120 ms after panel-on, then
-	 * re-applies the TDDI touch sync page to the active 120 Hz mode.
+	 * re-applies the TDDI touch sync page for the active refresh rate.
 	 */
 	msleep(120);
 	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, 0x53, 0x2c);
-	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, 0xff, 0x2a);
-	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, 0x23, 0x0d);
-	usleep_range(1000, 1100);
-	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, 0xff, 0x10);
+	nabu_csot_write_pen_sync(pinfo, &dsi_ctx, pinfo->refresh_rate);
 
 	return dsi_ctx.accum_err;
 }
@@ -1137,6 +1154,22 @@ static const struct drm_display_mode nabu_csot_modes[] = {
 		.vsync_end = 2560 + 26 + 4,
 		.vtotal = 2560 + 26 + 4 + 168,
 	},
+	{
+		/*
+		 * 60 Hz uses the vendor dfps_immediate_porch_mode_vfp formula:
+		 * VFP = 26 + V_TOTAL_120 * (120 - 60) / 60 = 26 + 2758 = 2784,
+		 * keeping the 120 Hz pixel clock and horizontal timings.
+		 */
+		.clock = (1600 + 88 + 40 + 40) * (2560 + 2784 + 4 + 168) * 60 / 1000,
+		.hdisplay = 1600,
+		.hsync_start = 1600 + 88,
+		.hsync_end = 1600 + 88 + 40,
+		.htotal = 1600 + 88 + 40 + 40,
+		.vdisplay = 2560,
+		.vsync_start = 2560 + 2784,
+		.vsync_end = 2560 + 2784 + 4,
+		.vtotal = 2560 + 2784 + 4 + 168,
+	},
 };
 
 static const struct drm_display_mode j606f_boe_modes[] = {
@@ -1207,6 +1240,7 @@ static const struct panel_desc nabu_csot_desc = {
 	.mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_CLOCK_NON_CONTINUOUS | MIPI_DSI_MODE_LPM,
 	.init_sequence = nabu_csot_init_sequence,
 	.is_dual_dsi = true,
+	.has_pen_fps_sync = true,
 };
 
 static const struct panel_desc j606f_boe_desc = {
@@ -1339,12 +1373,54 @@ static enum drm_panel_orientation nt36523_get_orientation(struct drm_panel *pane
 	return pinfo->orientation;
 }
 
+static void nt36523_mode_set(struct drm_panel *panel,
+			     const struct drm_display_mode *mode,
+			     const struct drm_display_mode *adjusted_mode)
+{
+	struct panel_info *pinfo = to_panel_info(panel);
+	const struct drm_display_mode *new_mode = adjusted_mode ? adjusted_mode : mode;
+	int refresh_rate = drm_mode_vrefresh(new_mode);
+
+	if (!pinfo->desc->has_pen_fps_sync)
+		return;
+
+	switch (refresh_rate) {
+	case 60:
+	case 120:
+		break;
+	default:
+		dev_warn(panel->dev, "unsupported refresh rate %d Hz\n",
+			 refresh_rate);
+		return;
+	}
+
+	if (pinfo->refresh_rate == refresh_rate)
+		return;
+
+	pinfo->refresh_rate = refresh_rate;
+
+	/*
+	 * A full modeset unprepares the panel before mode_set(), in which
+	 * case the init sequence applies the new refresh rate in prepare().
+	 * If the panel stays prepared, update the TDDI pen sync page now.
+	 */
+	if (panel->prepared) {
+		struct mipi_dsi_multi_context dsi_ctx = { .dsi = NULL };
+
+		nabu_csot_write_pen_sync(pinfo, &dsi_ctx, refresh_rate);
+		if (dsi_ctx.accum_err)
+			dev_err(panel->dev, "failed to set pen sync to %d Hz: %d\n",
+				refresh_rate, dsi_ctx.accum_err);
+	}
+}
+
 static const struct drm_panel_funcs nt36523_panel_funcs = {
 	.disable = nt36523_disable,
 	.prepare = nt36523_prepare,
 	.unprepare = nt36523_unprepare,
 	.get_modes = nt36523_get_modes,
 	.get_orientation = nt36523_get_orientation,
+	.mode_set = nt36523_mode_set,
 };
 
 static int nt36523_bl_update_status(struct backlight_device *bl)
@@ -1426,6 +1502,9 @@ static int nt36523_probe(struct mipi_dsi_device *dsi)
 	pinfo->desc = of_device_get_match_data(dev);
 	if (!pinfo->desc)
 		return -ENODEV;
+
+	pinfo->refresh_rate = pinfo->desc->num_modes ?
+			      drm_mode_vrefresh(&pinfo->desc->modes[0]) : 0;
 
 	/* If the panel is dual dsi, register DSI1 */
 	if (pinfo->desc->is_dual_dsi) {

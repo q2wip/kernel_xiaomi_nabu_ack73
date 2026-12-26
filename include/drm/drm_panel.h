@@ -34,6 +34,7 @@ struct backlight_device;
 struct dentry;
 struct device_node;
 struct drm_connector;
+struct drm_display_mode;
 struct drm_panel_follower;
 struct drm_panel;
 struct display_timing;
@@ -137,6 +138,21 @@ struct drm_panel_funcs {
 	 */
 	int (*get_timings)(struct drm_panel *panel, unsigned int num_timings,
 			   struct display_timing *timings);
+
+	/**
+	 * @mode_set:
+	 *
+	 * Notify the panel that the display mode is changing. Called by the
+	 * panel bridge from its &drm_bridge_funcs.mode_set operation. This
+	 * function is optional.
+	 *
+	 * @panel: DRM panel
+	 * @mode: requested display mode
+	 * @adjusted_mode: adjusted display mode for the CRTC
+	 */
+	void (*mode_set)(struct drm_panel *panel,
+			 const struct drm_display_mode *mode,
+			 const struct drm_display_mode *adjusted_mode);
 
 	/**
 	 * @debugfs_init:
