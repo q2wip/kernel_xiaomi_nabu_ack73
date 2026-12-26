@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config SPECTRA_CAMERA
+	tristate "Qualcomm Spectra Camera ISP driver (SM8150/nabu ACK 7.3 port)"
+	depends on VIDEO_DEV && MEDIA_CONTROLLER
+	select IOMMU_IOVA
+	help
+	  Enable Qualcomm Technologies, Inc. Spectra Camera ISP/ICP/JPEG/FD/LRME/Sensor
+	  driver stack ported from Xiaomi nabu 4.14 kernel to ACK 7.3.
