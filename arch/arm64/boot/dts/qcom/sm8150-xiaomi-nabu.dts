@@ -768,6 +768,14 @@
 		data-role = "dual";
 		self-powered;
 
+		/*
+		 * Advertise Type-C Audio Adapter Accessory support on the
+		 * standard usb-c-connector node so TCPM records
+		 * TYPEC_ACCESSORY_AUDIO in its port capabilities and drives
+		 * the FSA4480 into audio accessory mode on Ra/Ra attach.
+		 */
+		accessory-mode-audio;
+
 		/* USB 2.0 default source current until higher loads are validated. */
 		source-pdos = <PDO_FIXED(5000, 500,
 					 PDO_FIXED_DUAL_ROLE |
