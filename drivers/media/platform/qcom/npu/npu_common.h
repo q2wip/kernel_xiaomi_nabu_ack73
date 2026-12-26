@@ -202,6 +202,7 @@ struct npu_device {
 	struct mutex dev_lock;
 
 	struct platform_device *pdev;
+	struct dev_pm_domain_list *pd_list;
 
 	dev_t dev_num;
 	struct cdev cdev;

@@ -25,6 +25,7 @@
 #include <linux/kstrtox.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
+#include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
 #include <linux/poll.h>
 #include <linux/regulator/consumer.h>
@@ -496,6 +497,10 @@ int npu_enable_core_power(struct npu_device *npu_dev)
 
 	mutex_lock(&npu_dev->dev_lock);
 	if (!pwr->pwr_vote_num) {
+		/* Vote CX nominal corner before powering up NPU GDSC/clocks */
+		if (npu_dev->pd_list && npu_dev->pd_list->num_pds >= 2)
+			dev_pm_domain_set_performance_state(npu_dev->pd_list->pd_devs[1], 256);
+
 		/* Power up parent genpds (npucc NPU_CORE_GDSC + rpmhpd CX) first */
 		ret = pm_runtime_resume_and_get(dev);
 		if (ret) {
@@ -545,6 +550,8 @@ void npu_disable_core_power(struct npu_device *npu_dev)
 		npu_disable_regulators(npu_dev);
 		npu_disable_icc_bw(npu_dev);
 		ret = pm_runtime_put_sync(dev);
+		if (npu_dev->pd_list && npu_dev->pd_list->num_pds >= 2)
+			dev_pm_domain_set_performance_state(npu_dev->pd_list->pd_devs[1], 0);
 		if (ret)
 			dev_warn(dev, "pm_runtime_put_sync failed: %d\n", ret);
 		pwr->active_pwrlevel = pwr->default_pwrlevel;
@@ -1932,6 +1939,19 @@ static int npu_probe(struct platform_device *pdev)
 	mutex_init(&npu_dev->dev_lock);
 
 	platform_set_drvdata(pdev, npu_dev);
+
+	/* Attach multi power-domains (npu_core GDSC + cx RPMhPD) with PM runtime links */
+	if (!pdev->dev.pm_domain) {
+		static const struct dev_pm_domain_attach_data pd_data = {
+			.pd_flags = 0,
+		};
+		rc = devm_pm_domain_attach_list(&pdev->dev, &pd_data, &npu_dev->pd_list);
+		if (rc < 0) {
+			dev_err(&pdev->dev, "devm_pm_domain_attach_list failed: %d\n", rc);
+			goto error_get_dev_num;
+		}
+		dev_info(&pdev->dev, "attached %d power-domains\n", rc);
+	}
 
 	/* Enable runtime PM before any core power vote in probe */
 	rc = devm_pm_runtime_enable(&pdev->dev);
