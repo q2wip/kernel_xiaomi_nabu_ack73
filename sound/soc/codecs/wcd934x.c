@@ -550,6 +550,7 @@ struct wcd934x_codec {
 	struct wcd_mbhc_config mbhc_cfg;
 	struct wcd_mbhc_intr intr_ids;
 	bool mbhc_started;
+	bool mbhc_disabled;
 	struct mutex micb_lock;
 	u32 micb_ref[WCD934X_MAX_MICBIAS];
 	u32 pullup_ref[WCD934X_MAX_MICBIAS];
@@ -2864,6 +2865,11 @@ static int wcd934x_mbhc_init(struct snd_soc_component *component)
 	struct wcd934x_ddata *data = dev_get_drvdata(component->dev->parent);
 	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(component);
 	struct wcd_mbhc_intr *intr_ids = &wcd->intr_ids;
+
+	if (wcd->mbhc_disabled) {
+		dev_info(component->dev, "MBHC disabled by DT\n");
+		return 0;
+	}
 
 	intr_ids->mbhc_sw_intr = regmap_irq_get_virq(data->irq_data,
 						     WCD934X_IRQ_MBHC_SW_DET);
@@ -5692,6 +5698,7 @@ static int wcd934x_codec_parse_data(struct wcd934x_codec *wcd)
 	cfg->hph_thr = 50;
 
 	wcd_dt_parse_mbhc_data(dev, cfg);
+	wcd->mbhc_disabled = of_property_read_bool(dev->of_node, "qcom,mbhc-disable");
 
 	return 0;
 }

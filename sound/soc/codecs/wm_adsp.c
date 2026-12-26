@@ -804,6 +804,16 @@ VISIBLE_IF_KUNIT int wm_adsp_request_firmware_files(struct wm_adsp *dsp,
 	if (dsp->fwf_suffix)
 		suffix = dsp->fwf_suffix;
 
+	/*
+	 * Some non-ACPI DT bindings identify each codec instance only via
+	 * sound-name-prefix, which cs35l41 also falls back to as system_name.
+	 * Avoid appending the identical instance suffix twice to the firmware
+	 * filename (e.g. ...-spk-prot-br-br -> ...-spk-prot-br) so the first
+	 * request matches the installed per-instance firmware directly.
+	 */
+	if (system_name && suffix && !strcmp(system_name, suffix))
+		suffix = NULL;
+
 	if (system_name) {
 		ret = wm_adsp_request_firmware_file(dsp, &fw->wmfw,
 						    cirrus_dir, system_name,

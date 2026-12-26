@@ -768,6 +768,14 @@
 		data-role = "dual";
 		self-powered;
 
+		/*
+		 * Advertise Type-C Audio Adapter Accessory support on the
+		 * standard usb-c-connector node so TCPM records
+		 * TYPEC_ACCESSORY_AUDIO in its port capabilities and drives
+		 * the FSA4480 into audio accessory mode on Ra/Ra attach.
+		 */
+		accessory-mode-audio;
+
 		/* USB 2.0 default source current until higher loads are validated. */
 		source-pdos = <PDO_FIXED(5000, 500,
 					 PDO_FIXED_DUAL_ROLE |
@@ -1241,6 +1249,16 @@
 	qcom,micbias3-microvolt = <1800000>;
 	qcom,micbias4-microvolt = <1800000>;
 
+	/*
+	 * Interim false-plug workaround: the USB-C analog audio path is not
+	 * complete yet (TCPM audio accessory arrives, but WCD934x MBHC is not
+	 * gated by the FSA4480 audio mux and the headset playback/capture DAI +
+	 * AIDL HAL/policy path is not wired). With no analog accessory attached
+	 * the floating HPH inputs can fail the impedance ramp and be misreported
+	 * as a 0-ohm MONO/STEREO plug. Skip MBHC init until the gated path works.
+	 */
+	qcom,mbhc-disable;
+
 	qcom,hphl-jack-type-normally-open;
 	qcom,ground-jack-type-normally-open;
 	qcom,mbhc-buttons-vthreshold-microvolt = <75000 150000 237000 500000 500000 500000 500000 500000>;
@@ -1250,6 +1268,15 @@
 
 &wifi {
 	status = "okay";
+
+	/*
+	 * A19: WCN3990 QMI firmware reports no usable MAC and this unit has no
+	 * /mnt/vendor/persist/wlan/wlan_mac.bin (the stock symlink target is
+	 * absent), so ath10k used to call eth_random_addr() on every boot.
+	 * Pin a stable locally administered unicast address (0x02 first octet,
+	 * not a vendor OUI); device_get_mac_address() validates it in core.c.
+	 */
+	local-mac-address = [02 4e 41 42 55 01];
 
 	vdd-0.8-cx-mx-supply = <&vreg_l1a_0p75>;
 	vdd-1.8-xo-supply = <&vreg_l7a_1p8>;
