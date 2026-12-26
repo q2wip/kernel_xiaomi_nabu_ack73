@@ -1801,6 +1801,14 @@ config SM_GPUCC_8150
 	  Say Y if you want to support graphics controller devices and
 	  functionality such as 3D graphics.
 
+config MSM_NPUCC_SM8150
+	tristate "SM8150 NPU Clock Controller"
+	depends on ARM64 || COMPILE_TEST
+	default m if ARCH_QCOM
+	help
+	  Support for the NPU clock controller (npucc) and NPU_CORE_GDSC
+	  power domain on SM8150 devices.
+
 config SM_GPUCC_8250
 	tristate "SM8250 Graphics Clock Controller"
 	depends on ARM64 || COMPILE_TEST

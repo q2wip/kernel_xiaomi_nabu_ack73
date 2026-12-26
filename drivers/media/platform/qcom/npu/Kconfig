@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config MSM_NPU
+	tristate "QTI MSM Neural Processing Unit support"
+	depends on ARCH_QCOM
+	help
+	  Enable support for the Qualcomm Neural Processing Unit (NPU)
+	  on SM8150 (msm-nile) devices. The module is called msm_npu.

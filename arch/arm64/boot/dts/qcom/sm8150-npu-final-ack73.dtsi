@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+/*
+ * Final merged static DT draft for SM8150 NPU (Xiaomi Pad 5 / nabu), ACK 7.3.2.
+ *
+ * Merged from:
+ *  - S101-npu-reuse/npucc-pas/sm8150-npu-ack73-draft-v2.dtsi
+ *      (npucc v2 node with GCC_NPU_AXI_CLK, v2 iommus, corrected interconnects)
+ *  - S101-npu-reuse/msm-npu/source/dt/sm8150-npu-msm_npu-ack73.dtsi
+ *  - stock 4.14 nabu arch/arm64/boot/dts/qcom/sm8150-v2.dtsi &msm_npu
+ *      (qcom,npu-pwrlevels: 6 levels reg 0..5, vreg 1,2,3,4,6,7,
+ *       initial-pwrlevel = <5>; each 20-entry clk-freq array stripped of
+ *       the leading qdss_clk 0 so it matches the 19 DT clocks below)
+ *
+ * STATUS: STATIC DRAFT ONLY - status = "disabled"; not applied to any
+ * tracked kernel tree and not tested on device.
+ *
+ * Dependencies already present in ACK 7.3 sm8150.dtsi / sm8150-xiaomi-nabu.dts:
+ *  labels soc, gcc, rpmhcc, rpmhpd (SM8150_CX), apps_smmu, npu_mem,
+ *  compute_noc, gem_noc, config_noc and dt-bindings headers;
+ *  plus dt-bindings/clock/qcom,npucc-sm8150.h from the npucc-pas subtask.
+ * Firmware qcom/sm8150/xiaomi/nabu/npu.mdt + npu.b00..b04 must be staged
+ * under the firmware search path (e.g. /vendor/firmware/qcom/sm8150/xiaomi/nabu/).
+ * No remoteproc node: msm_npu calls qcom_mdt_pas_load()/qcom_pas_* directly
+ * for PAS ID 23 using memory-region = <&npu_mem>.
+ * LLCC is handled in-driver via llcc_slice_getd(LLCC_NPU == 23); 7.3 LLCC
+ * has no cache-slices phandle binding, so none is listed.
+ * qcom,npubw-dev / mboxes / qcom,npu-cxlimit-enable are intentionally omitted
+ * (interconnect + power-domains replace them; AOP/cxlimit are TODO in driver).
+ */
+
+#include <dt-bindings/clock/qcom,gcc-sm8150.h>
+#include <dt-bindings/clock/qcom,npucc-sm8150.h>
+#include <dt-bindings/interconnect/qcom,sm8150.h>
+#include <dt-bindings/power/qcom,rpmhpd.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+
+&soc {
+	npucc: clock-controller@9910000 {
+		compatible = "qcom,npucc-sm8150-v2", "qcom,npucc-sm8150";
+		reg = <0 0x09910000 0 0x10000>;
+		clocks = <&rpmhcc RPMH_CXO_CLK>,
+			 <&gcc GCC_NPU_GPLL0_CLK_SRC>,
+			 <&gcc GCC_NPU_GPLL0_DIV_CLK_SRC>,
+			 <&gcc GCC_NPU_AXI_CLK>,
+			 <&gcc GCC_NPU_CFG_AHB_CLK>;
+		clock-names = "bi_tcxo",
+			      "gcc_npu_gpll0_clk_src",
+			      "gcc_npu_gpll0_div_clk_src",
+			      "gcc_npu_axi_clk",
+			      "cfg_ahb";
+		power-domains = <&rpmhpd SM8150_CX>;
+		#clock-cells = <1>;
+		#reset-cells = <1>;
+		#power-domain-cells = <1>;
+	};
+
+	msm_npu: npu@9800000 {
+		compatible = "qcom,msm-npu";
+		status = "disabled"; /* enable after npucc + firmware staging */
+		reg = <0 0x09800000 0 0x40000>,
+		      <0 0x09900000 0 0x10000>,
+		      <0 0x09960200 0 0x600>;
+		reg-names = "tcm", "core", "bwmon";
+		interrupts = <GIC_SPI 364 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 366 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 368 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "error_irq", "wdg_bite_irq", "ipc_irq";
+		iommus = <&apps_smmu 0x1081 0x400>;
+		memory-region = <&npu_mem>;
+		firmware-name = "qcom/sm8150/xiaomi/nabu/npu.mdt";
+		clocks = <&gcc GCC_NPU_AT_CLK>,
+			 <&gcc GCC_NPU_TRIG_CLK>,
+			 <&npucc NPU_CC_ARMWIC_CORE_CLK>,
+			 <&npucc NPU_CC_CAL_DP_CLK>,
+			 <&npucc NPU_CC_CAL_DP_CDC_CLK>,
+			 <&npucc NPU_CC_CONF_NOC_AHB_CLK>,
+			 <&npucc NPU_CC_COMP_NOC_AXI_CLK>,
+			 <&npucc NPU_CC_NPU_CORE_CLK>,
+			 <&npucc NPU_CC_NPU_CORE_CTI_CLK>,
+			 <&npucc NPU_CC_NPU_CORE_APB_CLK>,
+			 <&npucc NPU_CC_NPU_CORE_ATB_CLK>,
+			 <&npucc NPU_CC_NPU_CPC_CLK>,
+			 <&npucc NPU_CC_NPU_CPC_TIMER_CLK>,
+			 <&npucc NPU_CC_QTIMER_CORE_CLK>,
+			 <&npucc NPU_CC_SLEEP_CLK>,
+			 <&npucc NPU_CC_BWMON_CLK>,
+			 <&npucc NPU_CC_PERF_CNT_CLK>,
+			 <&npucc NPU_CC_BTO_CORE_CLK>,
+			 <&npucc NPU_CC_XO_CLK>;
+		clock-names = "at_clk",
+			      "trig_clk",
+			      "armwic_core_clk",
+			      "cal_dp_clk",
+			      "cal_dp_cdc_clk",
+			      "conf_noc_ahb_clk",
+			      "comp_noc_axi_clk",
+			      "npu_core_clk",
+			      "npu_core_cti_clk",
+			      "npu_core_apb_clk",
+			      "npu_core_atb_clk",
+			      "npu_cpc_clk",
+			      "npu_cpc_timer_clk",
+			      "qtimer_core_clk",
+			      "sleep_clk",
+			      "bwmon_clk",
+			      "perf_cnt_clk",
+			      "bto_core_clk",
+			      "xo_clk";
+		power-domains = <&npucc NPU_CORE_GDSC>,
+				<&rpmhpd SM8150_CX>;
+		power-domain-names = "npu_core", "cx";
+		interconnects = <&compute_noc MASTER_NPU 0 &compute_noc SLAVE_CDSP_MEM_NOC 0>,
+				<&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_IMEM_CFG 0>;
+		interconnect-names = "icc-npu-cdspmem", "icc-cpu-imemcfg";
+		#cooling-cells = <2>;
+
+		qcom,npu-pwrlevels {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			compatible = "qcom,npu-pwrlevels";
+			initial-pwrlevel = <5>;
+			qcom,npu-pwrlevel@0 {
+				reg = <0>;
+				vreg = <1>;
+				clk-freq = <
+				0 0 100000000 300000000
+				300000000 19200000 150000000 100000000
+				37500000 19200000 60000000 100000000
+				19200000 19200000 0 19200000
+				300000000 19200000 19200000
+			>;
+			};
+			qcom,npu-pwrlevel@1 {
+				reg = <1>;
+				vreg = <2>;
+				clk-freq = <
+				0 0 150000000 400000000
+				400000000 37500000 200000000 150000000
+				75000000 19200000 120000000 150000000
+				19200000 19200000 0 19200000
+				400000000 19200000 19200000
+			>;
+			};
+			qcom,npu-pwrlevel@2 {
+				reg = <2>;
+				vreg = <3>;
+				clk-freq = <
+				0 0 200000000 487000000
+				487000000 37500000 300000000 200000000
+				150000000 19200000 240000000 200000000
+				19200000 19200000 0 19200000
+				487000000 19200000 19200000
+			>;
+			};
+			qcom,npu-pwrlevel@3 {
+				reg = <3>;
+				vreg = <4>;
+				clk-freq = <
+				0 0 300000000 652000000
+				652000000 75000000 403000000 300000000
+				150000000 19200000 240000000 300000000
+				19200000 19200000 0 19200000
+				652000000 19200000 19200000
+			>;
+			};
+			qcom,npu-pwrlevel@4 {
+				reg = <4>;
+				vreg = <6>;
+				clk-freq = <
+				0 0 400000000 811000000
+				811000000 75000000 533000000 400000000
+				150000000 19200000 300000000 400000000
+				19200000 19200000 0 19200000
+				811000000 19200000 19200000
+			>;
+			};
+			qcom,npu-pwrlevel@5 {
+				reg = <5>;
+				vreg = <7>;
+				clk-freq = <
+				0 0 400000000 908000000
+				908000000 75000000 533000000 400000000
+				150000000 19200000 300000000 400000000
+				19200000 19200000 0 19200000
+				908000000 19200000 19200000
+			>;
+			};
+		};
+	};
+};
