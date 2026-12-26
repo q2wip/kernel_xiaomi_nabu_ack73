@@ -7,6 +7,7 @@
 
 #include <linux/backlight.h>
 #include <linux/delay.h>
+#include <linux/export.h>
 #include <linux/gpio/consumer.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -22,6 +23,8 @@
 #include <drm/drm_of.h>
 #include <drm/drm_panel.h>
 
+#include <linux/input/nt36523_panel.h>
+
 #define DSI_NUM_MIN 1
 
 struct panel_info {
@@ -35,6 +38,7 @@ struct panel_info {
 	struct regulator *vddio;
 
 	int refresh_rate;
+	bool power_kept;
 };
 
 struct panel_desc {
@@ -60,6 +64,26 @@ static inline struct panel_info *to_panel_info(struct drm_panel *panel)
 {
 	return container_of(panel, struct panel_info, panel);
 }
+
+static bool nt36523_doubleclick_enabled;
+static nt36523_powerdown_cb_t nt36523_powerdown_cb;
+
+/*
+ * Called by the touch driver when double-tap-to-wake is enabled/disabled.
+ * While enabled, panel unprepare keeps vddio/reset alive so the TDDI touch
+ * controller can stay in wake-gesture mode across display off.
+ */
+void nt36523_panel_doubleclick_enable(bool enable)
+{
+	WRITE_ONCE(nt36523_doubleclick_enabled, enable);
+}
+EXPORT_SYMBOL_GPL(nt36523_panel_doubleclick_enable);
+
+void nt36523_panel_set_powerdown_callback(nt36523_powerdown_cb_t cb)
+{
+	WRITE_ONCE(nt36523_powerdown_cb, cb);
+}
+EXPORT_SYMBOL_GPL(nt36523_panel_set_powerdown_callback);
 
 static int elish_boe_init_sequence(struct panel_info *pinfo)
 {
@@ -1274,31 +1298,45 @@ static int nt36523_prepare(struct drm_panel *panel)
 	struct panel_info *pinfo = to_panel_info(panel);
 	int ret;
 
-	ret = regulator_enable(pinfo->vddio);
-	if (ret) {
-		dev_err(panel->dev, "failed to enable vddio regulator: %d\n", ret);
-		return ret;
-	}
+	if (!pinfo->power_kept) {
+		ret = regulator_enable(pinfo->vddio);
+		if (ret) {
+			dev_err(panel->dev, "failed to enable vddio regulator: %d\n",
+				ret);
+			return ret;
+		}
 
-	/* 4.14 panel supply sequence: vddio 20ms, enp 10ms, enn 10ms before reset. */
-	msleep(40);
+		/* 4.14 panel supply sequence: vddio 20ms, enp 10ms, enn 10ms before reset. */
+		msleep(40);
+	}
 
 	nt36523_reset(pinfo);
 
 	ret = pinfo->desc->init_sequence(pinfo);
 	if (ret < 0) {
+		if (pinfo->power_kept)
+			gpiod_set_value_cansleep(pinfo->reset_gpio, 1);
+		pinfo->power_kept = false;
 		regulator_disable(pinfo->vddio);
 		dev_err(panel->dev, "failed to initialize panel: %d\n", ret);
 		return ret;
 	}
 
+	pinfo->power_kept = false;
 	return 0;
 }
 
 static int nt36523_disable(struct drm_panel *panel)
 {
 	struct panel_info *pinfo = to_panel_info(panel);
+	nt36523_powerdown_cb_t cb;
 	int i;
+
+	if (READ_ONCE(nt36523_doubleclick_enabled)) {
+		cb = READ_ONCE(nt36523_powerdown_cb);
+		if (cb)
+			cb();
+	}
 
 	for (i = 0; i < DSI_NUM_MIN + pinfo->desc->is_dual_dsi; i++) {
 		struct mipi_dsi_multi_context dsi_ctx = { .dsi = pinfo->dsi[i]};
@@ -1321,6 +1359,12 @@ static int nt36523_unprepare(struct drm_panel *panel)
 {
 	struct panel_info *pinfo = to_panel_info(panel);
 
+	if (READ_ONCE(nt36523_doubleclick_enabled)) {
+		pinfo->power_kept = true;
+		return 0;
+	}
+
+	pinfo->power_kept = false;
 	gpiod_set_value_cansleep(pinfo->reset_gpio, 1);
 	regulator_disable(pinfo->vddio);
 

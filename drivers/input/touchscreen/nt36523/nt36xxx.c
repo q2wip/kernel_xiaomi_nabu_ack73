@@ -26,12 +26,16 @@
 #include <linux/debugfs.h>
 #include <linux/gpio/consumer.h>
 #include <linux/of_irq.h>
+#include <linux/pm_wakeup.h>
+#include <linux/input/tp_common.h>
+#include <linux/input/nt36523_panel.h>
 
 #ifdef CONFIG_DRM
 #include <drm/drm_notifier.h>
 #endif
 
 #include "nt36xxx.h"
+
 
 /* CSOT Nabu pen firmware reports 8x panel coordinates, as in the stock
  * 4.14 driver wgp_stylus axis range (abs_*_max * 8 - 1). */
@@ -52,6 +56,103 @@ uint32_t SWRST_N8_ADDR = 0; //read from dtsi
 uint32_t SPI_RD_FAST_ADDR = 0; //read from dtsi
 
 static uint8_t bTouchIsAwake = 0;
+
+#define GESTURE_DOUBLE_CLICK 15
+#define GESTURE_PEN_ONE_CLICK 25
+#define DATA_PROTOCOL 30
+#define FUNCPAGE_GESTURE 1
+
+static void nvt_ts_wakeup_gesture_report(uint8_t gesture_id, uint8_t *data)
+{
+	uint32_t keycode = 0;
+	uint8_t func_type = data[2];
+	uint8_t func_id = data[3];
+
+	if ((gesture_id == DATA_PROTOCOL) && (func_type == FUNCPAGE_GESTURE))
+		gesture_id = func_id;
+	else if (gesture_id > DATA_PROTOCOL)
+		return;
+
+	switch (gesture_id) {
+	case GESTURE_DOUBLE_CLICK:
+		NVT_LOG("Gesture: double click\n");
+		if (READ_ONCE(ts->db_wakeup) & 0x01)
+			keycode = KEY_WAKEUP;
+		break;
+	case GESTURE_PEN_ONE_CLICK:
+		NVT_LOG("Gesture: pen one click\n");
+		if (READ_ONCE(ts->db_wakeup) & 0x02)
+			keycode = KEY_WAKEUP;
+		break;
+	default:
+		break;
+	}
+
+	if (keycode) {
+		input_report_key(ts->input_dev, keycode, 1);
+		input_sync(ts->input_dev);
+		input_report_key(ts->input_dev, keycode, 0);
+		input_sync(ts->input_dev);
+	}
+}
+
+static void nvt_set_irq_wake_locked(bool enable)
+{
+	if (enable) {
+		if (!ts->irq_wake_enabled) {
+			int ret = enable_irq_wake(ts->client->irq);
+
+			if (ret) {
+				NVT_ERR("enable_irq_wake failed: %d\n", ret);
+				return;
+			}
+			ts->irq_wake_enabled = true;
+		}
+	} else if (ts->irq_wake_enabled) {
+		disable_irq_wake(ts->client->irq);
+		ts->irq_wake_enabled = false;
+	}
+}
+
+static int nvt_send_host_cmd(uint8_t cmd)
+{
+	uint8_t buf[2] = { EVENT_MAP_HOST_CMD, cmd };
+	int ret;
+
+	ret = CTP_SPI_WRITE(ts->client, buf, sizeof(buf));
+	if (ret)
+		NVT_ERR("send host cmd 0x%02X failed: %d\n", cmd, ret);
+	return ret;
+}
+
+/* Caller must hold ts->state_lock. */
+static int nvt_enable_doubleclick_locked(void)
+{
+	int ret;
+
+	if (!ts->db_wakeup || ts->gesture_armed)
+		return 0;
+
+	ret = nvt_send_host_cmd(0x13);
+	if (ret)
+		return ret;
+
+	ts->gesture_armed = true;
+	msleep(20);
+	NVT_LOG("Enabled touch wakeup gesture\n");
+	return 0;
+}
+
+static void nvt_panel_powerdown_cb(void)
+{
+	if (!ts || !ts->client)
+		return;
+
+	mutex_lock(&ts->state_lock);
+	if (ts->db_wakeup && READ_ONCE(bTouchIsAwake))
+		nvt_enable_doubleclick_locked();
+	mutex_unlock(&ts->state_lock);
+}
 
 /*******************************************************
 Description:
@@ -772,7 +873,10 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 		sched_set_fifo(touch_task);
 	}
 
-	if (ts->dev_pm_suspend) {
+	if (!READ_ONCE(bTouchIsAwake))
+		pm_wakeup_event(&ts->input_dev->dev, 5000);
+
+	if (READ_ONCE(ts->dev_pm_suspend)) {
 		if (!wait_for_completion_timeout(&ts->dev_pm_suspend_completion,
 						 msecs_to_jiffies(500))) {
 			NVT_ERR("system(spi) can't finished resuming procedure, skip it\n");
@@ -805,7 +909,7 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 		 * golden CRC = 0, and it stays dead until the next resume.
 		 * The next unblank runs a full firmware download anyway.
 		 */
-		if (!bTouchIsAwake)
+		if (!READ_ONCE(bTouchIsAwake))
 			return IRQ_HANDLED;
 
 		if (buf[1] == 0xFD) {
@@ -818,6 +922,12 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 
 	if (nvt_fw_recovery(buf))
 		return IRQ_HANDLED;
+
+	if (!READ_ONCE(bTouchIsAwake)) {
+		input_id = (uint8_t)(buf[1] >> 3);
+		nvt_ts_wakeup_gesture_report(input_id, buf);
+		return IRQ_HANDLED;
+	}
 
 	finger_cnt = 0;
 
@@ -992,6 +1102,175 @@ nvt_set_pen_enable_out:
 	return ret;
 }
 
+/* Caller must hold ts->state_lock. */
+static int nvt_set_db_wakeup_locked(bool enable)
+{
+	bool was_enabled = !!READ_ONCE(ts->db_wakeup);
+	bool awake;
+
+	if (was_enabled == enable) {
+		nt36523_panel_doubleclick_enable(enable);
+		return 0;
+	}
+
+	ts->db_wakeup = enable ? 1 : 0;
+	nt36523_panel_doubleclick_enable(enable);
+	NVT_LOG("double tap to wake %s\n", enable ? "enabled" : "disabled");
+
+	awake = READ_ONCE(bTouchIsAwake);
+	if (awake) {
+		/* Gesture mode is only armed by the next panel powerdown path. */
+		if (!enable) {
+			ts->gesture_armed = false;
+			nvt_set_irq_wake_locked(false);
+		}
+		return 0;
+	}
+
+	if (!enable) {
+		/* Leave gesture mode if this off cycle is already armed. */
+		if (ts->gesture_armed) {
+			nvt_send_host_cmd(0x11);
+			ts->gesture_armed = false;
+		}
+		nvt_set_irq_wake_locked(false);
+	} else {
+		/*
+		 * The panel may already be powered off for this off cycle.
+		 * Keep the preference; the next panel powerdown arms it.
+		 */
+		NVT_LOG("double tap enabled while screen off; applies at next screen off\n");
+	}
+
+	return 0;
+}
+
+static ssize_t double_tap_show(struct kobject *kobj,
+			       struct kobj_attribute *attr, char *buf)
+{
+	if (!ts)
+		return -ENODEV;
+	return sprintf(buf, "%d\n", !!READ_ONCE(ts->db_wakeup));
+}
+
+static ssize_t double_tap_store(struct kobject *kobj,
+				struct kobj_attribute *attr, const char *buf,
+				size_t count)
+{
+	int rc, val;
+
+	rc = kstrtoint(buf, 10, &val);
+	if (rc)
+		return -EINVAL;
+	if (!ts)
+		return -ENODEV;
+
+	mutex_lock(&ts->state_lock);
+	nvt_set_db_wakeup_locked(!!val);
+	mutex_unlock(&ts->state_lock);
+
+	return count;
+}
+
+static struct tp_common_ops double_tap_ops = {
+	.show = double_tap_show,
+	.store = double_tap_store,
+};
+
+static ssize_t pen_show(struct kobject *kobj, struct kobj_attribute *attr,
+			char *buf)
+{
+	if (!ts)
+		return -ENODEV;
+	return sprintf(buf, "%d\n", !!READ_ONCE(ts->pen_input_dev_enable));
+}
+
+static ssize_t pen_store(struct kobject *kobj, struct kobj_attribute *attr,
+			 const char *buf, size_t count)
+{
+	int rc, val;
+	bool enable;
+
+	rc = kstrtoint(buf, 10, &val);
+	if (rc)
+		return -EINVAL;
+	if (!ts)
+		return -ENODEV;
+
+	enable = !!val;
+	mutex_lock(&ts->state_lock);
+	ts->pen_input_dev_enable = enable;
+	disable_pen_input_device(!enable);
+	release_pen_event();
+	mutex_unlock(&ts->state_lock);
+
+	return count;
+}
+
+static struct tp_common_ops pen_ops = {
+	.show = pen_show,
+	.store = pen_store,
+};
+
+static ssize_t pen_gen2_force_show(struct kobject *kobj,
+				   struct kobj_attribute *attr, char *buf)
+{
+	if (!ts)
+		return -ENODEV;
+	return sprintf(buf, "%d\n", !!READ_ONCE(ts->pen_gen2_force));
+}
+
+static ssize_t pen_gen2_force_store(struct kobject *kobj,
+				    struct kobj_attribute *attr,
+				    const char *buf, size_t count)
+{
+	int rc, val;
+
+	rc = kstrtoint(buf, 10, &val);
+	if (rc)
+		return -EINVAL;
+	if (!ts)
+		return -ENODEV;
+
+	ts->pen_gen2_force = !!val;
+	return count;
+}
+
+static struct tp_common_ops pen_gen2_force_ops = {
+	.show = pen_gen2_force_show,
+	.store = pen_gen2_force_store,
+};
+
+static ssize_t nvt_game_mode_show(struct kobject *kobj,
+				  struct kobj_attribute *attr, char *buf)
+{
+	if (!ts)
+		return -ENODEV;
+	return sprintf(buf, "%d\n", !!READ_ONCE(ts->nvt_game_mode));
+}
+
+static ssize_t nvt_game_mode_store(struct kobject *kobj,
+				   struct kobj_attribute *attr,
+				   const char *buf, size_t count)
+{
+	int rc, val;
+
+	rc = kstrtoint(buf, 10, &val);
+	if (rc)
+		return -EINVAL;
+	if (!ts)
+		return -ENODEV;
+
+	ts->nvt_game_mode = !!val;
+	NVT_LOG("game mode %s\n", ts->nvt_game_mode ? "enabled" : "disabled");
+	return count;
+}
+
+static struct tp_common_ops game_mode_ops = {
+	.show = nvt_game_mode_show,
+	.store = nvt_game_mode_store,
+};
+
 static void nvt_suspend_work(struct work_struct *work)
 {
 	struct nvt_ts_data *ts_core =
@@ -1076,6 +1355,7 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	}
 
 	mutex_init(&ts->xbuf_lock);
+	mutex_init(&ts->state_lock);
 
 	//---eng reset before TP_RESX high
 	nvt_eng_reset();
@@ -1116,7 +1396,14 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	ts->input_dev->keybit[BIT_WORD(BTN_TOUCH)] = BIT_MASK(BTN_TOUCH);
 	ts->input_dev->propbit[0] = BIT(INPUT_PROP_DIRECT);
 
-	ts->db_wakeup = 0;
+	/*
+	 * Userspace restores the double-tap preference before this module is
+	 * loaded on sys.boot_completed, so consume the cached setting here.
+	 */
+	ts->db_wakeup = !!tp_common_get_double_tap();
+	ts->pen_input_dev_enable = true;
+	ts->nvt_game_mode = !!tp_common_get_game_mode();
+	ts->pen_gen2_force = !!tp_common_get_pen_gen2_force();
 	ts->fw_ver = 0;
 	ts->x_num = 32;
 	ts->y_num = 50;
@@ -1142,6 +1429,8 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	input_set_abs_params(ts->input_dev, ABS_MT_POSITION_Y, 0,
 			     ts->abs_y_max - 1, 0, 0);
 #endif //TOUCH_MAX_FINGER_NUM > 1
+
+	input_set_capability(ts->input_dev, EV_KEY, KEY_WAKEUP);
 
 	sprintf(ts->phys, "input/ts");
 	ts->input_dev->name = NVT_TS_NAME;
@@ -1278,6 +1567,26 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 
 	bTouchIsAwake = 1;
 	disable_pen_input_device(false);
+
+	{
+		int cached_dt = !!tp_common_get_double_tap();
+		int cached_gm = !!tp_common_get_game_mode();
+
+		mutex_lock(&ts->state_lock);
+		if (cached_dt != ts->db_wakeup)
+			nvt_set_db_wakeup_locked(cached_dt);
+		ts->nvt_game_mode = cached_gm;
+		mutex_unlock(&ts->state_lock);
+	}
+
+	device_init_wakeup(&ts->input_dev->dev, 1);
+	nt36523_panel_doubleclick_enable(!!ts->db_wakeup);
+	nt36523_panel_set_powerdown_callback(nvt_panel_powerdown_cb);
+	tp_common_set_double_tap_ops(&double_tap_ops);
+	tp_common_set_pen_ops(&pen_ops);
+	tp_common_set_pen_gen2_force_ops(&pen_gen2_force_ops);
+	tp_common_set_game_mode_ops(&game_mode_ops);
+
 	NVT_LOG("end\n");
 
 	nvt_irq_enable(true);
@@ -1314,6 +1623,7 @@ err_input_register_device_failed:
 	}
 err_input_dev_alloc_failed:
 err_chipvertrim_failed:
+	mutex_destroy(&ts->state_lock);
 	mutex_destroy(&ts->xbuf_lock);
 	nvt_gpio_deconfig(ts);
 err_gpio_config_failed:
@@ -1353,9 +1663,29 @@ static void nvt_ts_remove(struct spi_device *client)
 		NVT_ERR("Error occurred while unregistering drm_notifier.\n");
 #endif
 
+	if (ts->event_wq) {
+		flush_workqueue(ts->event_wq);
+		destroy_workqueue(ts->event_wq);
+		ts->event_wq = NULL;
+	}
+
+	mutex_lock(&ts->state_lock);
+	nvt_set_irq_wake_locked(false);
+	nt36523_panel_set_powerdown_callback(NULL);
+	nt36523_panel_doubleclick_enable(false);
+	bTouchIsAwake = 0;
+	mutex_unlock(&ts->state_lock);
+
+	tp_common_set_double_tap_ops(NULL);
+	tp_common_set_pen_ops(NULL);
+	tp_common_set_pen_gen2_force_ops(NULL);
+	tp_common_set_game_mode_ops(NULL);
+
 	nvt_irq_enable(false);
 	free_irq(client->irq, ts);
+	device_init_wakeup(&ts->input_dev->dev, 0);
 
+	mutex_destroy(&ts->state_lock);
 	mutex_destroy(&ts->xbuf_lock);
 
 	nvt_gpio_deconfig(ts);
@@ -1384,14 +1714,30 @@ static void nvt_ts_shutdown(struct spi_device *client)
 {
 	NVT_LOG("Shutdown driver...\n");
 
+	mutex_lock(&ts->state_lock);
+	nvt_set_irq_wake_locked(false);
+	nt36523_panel_set_powerdown_callback(NULL);
+	nt36523_panel_doubleclick_enable(false);
+	bTouchIsAwake = 0;
+	mutex_unlock(&ts->state_lock);
+
+	tp_common_set_double_tap_ops(NULL);
+	tp_common_set_pen_ops(NULL);
+	tp_common_set_pen_gen2_force_ops(NULL);
+	tp_common_set_game_mode_ops(NULL);
+
 	nvt_irq_enable(false);
+	device_init_wakeup(&ts->input_dev->dev, 0);
 
 #ifdef CONFIG_DRM
 	if (mi_drm_unregister_client(&ts->drm_notif))
 		NVT_ERR("Error occurred while unregistering drm_notifier.\n");
 #endif
 
-	destroy_workqueue(ts->event_wq);
+	if (ts->event_wq) {
+		destroy_workqueue(ts->event_wq);
+		ts->event_wq = NULL;
+	}
 }
 
 /*******************************************************
@@ -1403,10 +1749,11 @@ return:
 *******************************************************/
 static int32_t nvt_ts_suspend(struct device *dev)
 {
-	uint8_t buf[4] = { 0 };
 	uint32_t i = 0;
 
+	mutex_lock(&ts->state_lock);
 	if (!bTouchIsAwake) {
+		mutex_unlock(&ts->state_lock);
 		NVT_LOG("Touch is already suspend\n");
 		return 0;
 	}
@@ -1427,20 +1774,14 @@ static int32_t nvt_ts_suspend(struct device *dev)
 
 	if (ts->db_wakeup) {
 		/*---write command to enter "wakeup gesture mode"---*/
-		/*DoubleClick wakeup CMD was sent by display to meet timing*/
-		/*
-		buf[0] = EVENT_MAP_HOST_CMD;
-		buf[1] = 0x13;
-		CTP_SPI_WRITE(ts->client, buf, 2);
-		*/
-		enable_irq_wake(ts->client->irq);
-
-		NVT_LOG("Enabled touch wakeup gesture\n");
+		if (nvt_enable_doubleclick_locked())
+			NVT_ERR("failed to enable wakeup gesture\n");
+		nvt_set_irq_wake_locked(true);
 	} else {
 		/*---write command to enter "deep sleep mode"---*/
-		buf[0] = EVENT_MAP_HOST_CMD;
-		buf[1] = 0x11;
-		CTP_SPI_WRITE(ts->client, buf, 2);
+		ts->gesture_armed = false;
+		nvt_send_host_cmd(0x11);
+		nvt_set_irq_wake_locked(false);
 	}
 
 	/* release all touches */
@@ -1461,6 +1802,7 @@ static int32_t nvt_ts_suspend(struct device *dev)
 	else
 		NVT_ERR("IC state may error,caused by suspend/resume flow, please CHECK!!");
 	pm_relax(dev);
+	mutex_unlock(&ts->state_lock);
 	NVT_LOG("end\n");
 
 	return 0;
@@ -1478,8 +1820,11 @@ static int32_t nvt_ts_resume(struct device *dev)
 	int32_t ret = 0;
 	bool irq_on;
 
+	mutex_lock(&ts->state_lock);
+
 	if (bTouchIsAwake) {
 		if (!ts->fw_pending) {
+			mutex_unlock(&ts->state_lock);
 			NVT_LOG("Touch is already resume\n");
 			return 0;
 		}
@@ -1492,10 +1837,11 @@ static int32_t nvt_ts_resume(struct device *dev)
 		if (ret)
 			NVT_ERR("download firmware failed (%d), again at the next unblank\n", ret);
 		else
-			disable_pen_input_device(false);	/* probe's pen setting went to an IC without firmware */
+			disable_pen_input_device(!ts->pen_input_dev_enable);	/* probe's pen setting went to an IC without firmware */
 		ts->fw_pending = ret != 0;
 		if (irq_on)
 			nvt_irq_enable(true);
+		mutex_unlock(&ts->state_lock);
 		return 0;
 	}
 
@@ -1530,26 +1876,24 @@ static int32_t nvt_ts_resume(struct device *dev)
 	}
 	ts->fw_pending = ret != 0;
 
-	if (!ts->db_wakeup && !ts->irq_enabled)
+	bTouchIsAwake = 1;
+	if (!ts->irq_enabled)
 		nvt_irq_enable(true);
 
-	bTouchIsAwake = 1;
+	ts->gesture_armed = false;
+	nvt_set_irq_wake_locked(false);
+	nt36523_panel_doubleclick_enable(!!ts->db_wakeup);
 
-	disable_pen_input_device(false);
+	disable_pen_input_device(!ts->pen_input_dev_enable);
 	if (likely(ts->ic_state == NVT_IC_RESUME_IN)) {
 		ts->ic_state = NVT_IC_RESUME_OUT;
 	} else {
 		NVT_ERR("IC state may error,caused by suspend/resume flow, please CHECK!!");
 	}
-	if (ts->gesture_command_delayed >= 0) {
-		ts->db_wakeup = ts->gesture_command_delayed;
-		ts->gesture_command_delayed = -1;
-		NVT_LOG("execute delayed command, set double click wakeup %d\n",
-			ts->db_wakeup);
-	}
 
 	if (ts->dev_pm_suspend)
 		pm_relax(dev);
+	mutex_unlock(&ts->state_lock);
 	NVT_LOG("end\n");
 
 	return 0;
@@ -1587,24 +1931,25 @@ static int nvt_drm_notifier_callback(struct notifier_block *self,
 
 static int nvt_pm_suspend(struct device *dev)
 {
-	if (device_may_wakeup(dev) && ts->db_wakeup) {
-		NVT_LOG("enable touch irq wake\n");
-		enable_irq_wake(ts->client->irq);
-	}
-	ts->dev_pm_suspend = true;
+	mutex_lock(&ts->state_lock);
+	if (ts->db_wakeup && !READ_ONCE(bTouchIsAwake))
+		nvt_set_irq_wake_locked(true);
 	reinit_completion(&ts->dev_pm_suspend_completion);
+	smp_wmb();
+	ts->dev_pm_suspend = true;
+	mutex_unlock(&ts->state_lock);
 
 	return 0;
 }
 
 static int nvt_pm_resume(struct device *dev)
 {
-	if (device_may_wakeup(dev) && ts->db_wakeup) {
-		NVT_LOG("disable touch irq wake\n");
-		disable_irq_wake(ts->client->irq);
-	}
+	mutex_lock(&ts->state_lock);
+	nvt_set_irq_wake_locked(false);
+	smp_wmb();
 	ts->dev_pm_suspend = false;
-	complete(&ts->dev_pm_suspend_completion);
+	complete_all(&ts->dev_pm_suspend_completion);
+	mutex_unlock(&ts->state_lock);
 
 	return 0;
 }

@@ -1414,5 +1414,18 @@ config TOUCHSCREEN_HIMAX_HX83112B
 	  To compile this driver as a module, choose M here: the
 	  module will be called himax_hx83112b.
 
+config TOUCHSCREEN_COMMON
+	bool "Common /sys/touchpanel interface for touchscreens"
+	default y
+	help
+	  Say Y here to expose the /sys/touchpanel control nodes used by
+	  Xiaomi userspace (double tap to wake, pen, game mode).
+
+	  The nodes are created early so vendor init can set their ownership
+	  and userspace can restore saved settings before a touch driver
+	  module is loaded.
+
+	  If unsure, say Y.
+
 source "drivers/input/touchscreen/nt36523/Kconfig"
 endif

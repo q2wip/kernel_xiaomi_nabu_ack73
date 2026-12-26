@@ -79,6 +79,7 @@ struct nvt_ts_data {
 	struct input_dev *input_dev;
 	struct input_dev *pen_input_dev;
 	struct mutex xbuf_lock;
+	struct mutex state_lock;
 	struct pinctrl *ts_pinctrl;
 	struct pinctrl_state *pinctrl_state_active;
 	struct pinctrl_state *pinctrl_state_suspend;
@@ -99,6 +100,10 @@ struct nvt_ts_data {
 	bool pen_input_dev_enable;
 	bool wgp_stylus;
 	bool dev_pm_suspend;
+	bool irq_wake_enabled;
+	bool gesture_armed;
+	bool nvt_game_mode;
+	bool pen_gen2_force;
 	bool fw_pending;	/* the last download failed: the next unblank downloads again */
 	int8_t phys[32];
 	int8_t pen_phys[32];
