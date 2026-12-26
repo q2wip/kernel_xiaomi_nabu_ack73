@@ -18,6 +18,9 @@
 
 /* SOC */
 #define BATT_MONOTONIC_SOC		0x009
+#define BATT_CAPACITY_MAX		100
+#define FULL_SOC_RAW			0xff
+#define FULL_SOC_REPORT_THR		250
 
 /* BATT */
 #define PARAM_ADDR_BATT_TEMP		0x150
@@ -93,6 +96,7 @@ struct qcom_fg_chip {
 	struct power_supply_battery_info *batt_info;
 	struct power_supply *chg_psy;
 	int status;
+	bool report_full;
 	struct delayed_work status_changed_work;
 
 	struct completion sram_access_granted;
@@ -478,6 +482,38 @@ out:
  * BATTERY STATUS
  * ***********************/
 
+/*
+ * Translate the raw monotonic SOC to battery capacity percentage. Raw values
+ * 0 and 0xff map exactly to 0% and 100%; 1..254 map to 1..99%. When the
+ * charger has terminated charging (report_full), raw values close to full
+ * scale are reported as full, matching the vendor fuel gauge behavior.
+ */
+static int qcom_fg_msoc_to_capacity(int msoc, bool report_full)
+{
+	int capacity;
+
+	if (msoc == FULL_SOC_RAW) {
+		capacity = BATT_CAPACITY_MAX;
+	} else if (msoc == 0) {
+		capacity = 0;
+	} else if (report_full && msoc >= FULL_SOC_REPORT_THR - 2 &&
+		   msoc < FULL_SOC_RAW) {
+		capacity = DIV_ROUND_CLOSEST(msoc * BATT_CAPACITY_MAX,
+					     FULL_SOC_RAW) + 1;
+		if (capacity > BATT_CAPACITY_MAX)
+			capacity = BATT_CAPACITY_MAX;
+	} else if (report_full && msoc >= FULL_SOC_REPORT_THR - 4 &&
+		   msoc <= FULL_SOC_REPORT_THR - 3) {
+		capacity = DIV_ROUND_CLOSEST(msoc * BATT_CAPACITY_MAX,
+					     FULL_SOC_RAW);
+	} else {
+		capacity = DIV_ROUND_CLOSEST((msoc - 1) * (BATT_CAPACITY_MAX - 2),
+					     FULL_SOC_RAW - 2) + 1;
+	}
+
+	return capacity;
+}
+
 /**
  * @brief qcom_fg_get_capacity() - Get remaining capacity of battery
  *
@@ -488,6 +524,7 @@ out:
 static int qcom_fg_get_capacity(struct qcom_fg_chip *chip, int *val)
 {
 	u8 cap[2];
+	int msoc;
 	int ret;
 
 	ret = qcom_fg_read(chip, cap, BATT_MONOTONIC_SOC, 2);
@@ -500,7 +537,21 @@ static int qcom_fg_get_capacity(struct qcom_fg_chip *chip, int *val)
 		cap[0] = cap[0] < cap[1] ? cap[0] : cap[1];
 	}
 
-	*val = DIV_ROUND_CLOSEST((cap[0] - 1) * 98, 0xff - 2) + 1;
+	msoc = cap[0];
+
+	/*
+	 * Mirror the vendor fuel gauge near-full reporting: once the charger
+	 * terminates charging, treat raw SOC values close to full scale as a
+	 * full battery so capacity reaches 100% before raw SOC hits 0xff.
+	 * Keep report_full latched until raw SOC drops well below the
+	 * near-full window, so unplugging does not immediately drop capacity.
+	 */
+	if (chip->status == POWER_SUPPLY_STATUS_FULL)
+		chip->report_full = true;
+	else if (chip->report_full && msoc < FULL_SOC_REPORT_THR - 4)
+		chip->report_full = false;
+
+	*val = qcom_fg_msoc_to_capacity(msoc, chip->report_full);
 
 	return 0;
 }
