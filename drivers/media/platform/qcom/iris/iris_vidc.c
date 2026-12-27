@@ -458,6 +458,11 @@ static int iris_enum_framesizes(struct file *filp, void *fh,
 	fsize->stepwise.min_height = caps->min_frame_height;
 	fsize->stepwise.max_height = caps->max_frame_height;
 	fsize->stepwise.step_height = STEP_HEIGHT;
+	if (inst->domain == ENCODER && fsize->pixel_format == V4L2_PIX_FMT_H264 &&
+	    inst->core->iris_platform_data->legacy_vpu5) {
+		fsize->stepwise.min_width = 96;
+		fsize->stepwise.min_height = 96;
+	}
 
 	return ret;
 }
@@ -469,7 +474,7 @@ static int iris_enum_frameintervals(struct file *filp, void *fh,
 	struct iris_inst *inst = iris_get_inst(filp);
 	struct iris_core *core = inst->core;
 	struct platform_inst_caps *caps;
-	u32 fps, mbpf;
+	u32 fps, mbpf, min_width, min_height;
 	int ret = 0;
 
 	if (inst->domain == DECODER)
@@ -486,10 +491,14 @@ static int iris_enum_frameintervals(struct file *filp, void *fh,
 		return -EINVAL;
 
 	caps = inst->core->iris_platform_data->inst_caps;
+	min_width = caps->min_frame_width;
+	min_height = caps->min_frame_height;
+	if (fival->pixel_format == V4L2_PIX_FMT_H264 && core->iris_platform_data->legacy_vpu5)
+		min_width = min_height = 96;
 	if (fival->width > caps->max_frame_width ||
-	    fival->width < caps->min_frame_width ||
+	    fival->width < min_width ||
 	    fival->height > caps->max_frame_height ||
-	    fival->height < caps->min_frame_height)
+	    fival->height < min_height)
 		return -EINVAL;
 
 	mbpf = NUM_MBS_PER_FRAME(fival->height, fival->width);

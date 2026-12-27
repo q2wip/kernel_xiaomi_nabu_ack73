@@ -61,6 +61,9 @@ static int iris_check_resolution_supported(struct iris_inst *inst)
 	max_width = caps->max_frame_width;
 	min_height = caps->min_frame_height;
 	max_height = caps->max_frame_height;
+	if (inst->domain == ENCODER && inst->codec == V4L2_PIX_FMT_H264 &&
+	    inst->core->iris_platform_data->legacy_vpu5)
+		min_width = min_height = 96;
 
 	if (!(min_width <= width && width <= max_width) ||
 	    !(min_height <= height && height <= max_height))
