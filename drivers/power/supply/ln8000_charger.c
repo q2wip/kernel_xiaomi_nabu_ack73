@@ -915,6 +915,8 @@ static int ln8000_change_opmode(struct ln8000_info *info, unsigned int target_mo
  */
 static void ln8000_force_standby(struct ln8000_info *info, const char *reason)
 {
+    int ret;
+
     if (!READ_ONCE(info->chg_en))
         return;
 
@@ -922,9 +924,22 @@ static void ln8000_force_standby(struct ln8000_info *info, const char *reason)
             reason, info->pwr_status, info->iin_uA, info->vbus_uV,
             info->vbat_uV);
 
+    /*
+     * Only stop polling after the hardware actually acknowledged standby.
+     * If I2C fails, keep chg_en set and retry quickly so a switching stage
+     * can never be abandoned while it may still be back-feeding VBUS.
+     */
+    ret = ln8000_change_opmode(info, LN8000_OPMODE_STANDBY);
+    if (ret) {
+        ln_err("force standby (%s) failed: %d, retrying\n", reason, ret);
+        if (!READ_ONCE(info->suspended))
+            schedule_delayed_work(&info->charge_work,
+                                  msecs_to_jiffies(100));
+        return;
+    }
+
     WRITE_ONCE(info->chg_en, false);
     WRITE_ONCE(info->low_iin_cnt, 0);
-    ln8000_change_opmode(info, LN8000_OPMODE_STANDBY);
     ln8000_enable_rcp(info, false);
 
     if (info->psy_chg)
@@ -1043,17 +1058,25 @@ static int ln8000_get_adc_data(struct ln8000_info *info, unsigned int ch, int *r
 static void psy_chg_get_ti_alarm_status(struct work_struct *work)
 {
     struct ln8000_info *info = container_of(work, struct ln8000_info, charge_work.work);
-    int v_offset;
+    int ret, v_offset;
     bool bus_ovp, bus_ocp, bat_ovp;
     u8 val[4];
 
     if (READ_ONCE(info->suspended))
         return;
 
-    ln8000_check_status(info);
-    ln8000_get_adc_data(info, LN8000_ADC_CH_VIN, &info->vbus_uV);
-    ln8000_get_adc_data(info, LN8000_ADC_CH_IIN, &info->iin_uA);
-    ln8000_get_adc_data(info, LN8000_ADC_CH_VBAT, &info->vbat_uV);
+    ret = ln8000_check_status(info);
+    if (!ret)
+        ret = ln8000_get_adc_data(info, LN8000_ADC_CH_VIN, &info->vbus_uV);
+    if (!ret)
+        ret = ln8000_get_adc_data(info, LN8000_ADC_CH_IIN, &info->iin_uA);
+    if (!ret)
+        ret = ln8000_get_adc_data(info, LN8000_ADC_CH_VBAT, &info->vbat_uV);
+    if (ret) {
+        if (READ_ONCE(info->chg_en))
+            ln8000_force_standby(info, "FG status/ADC read failure");
+        return;
+    }
 
     bus_ovp = (info->vbus_uV > info->vin_ovp_alarm_th) ? 1 : 0;
     bus_ocp = (info->iin_uA > info->iin_ocp_alarm_th) ? 1 : 0;
@@ -1212,18 +1235,25 @@ static int psy_chg_set_charging_enable(struct ln8000_info *info, int val)
     if (val) {
         ln_info("start charging\n");
         op_mode = LN8000_OPMODE_SWITCHING;
+        /* when the start-up to charging, we need to disable rcp */
+        ln8000_enable_rcp(info, 0);
     } else {
         ln_info("stop charging\n");
         op_mode = LN8000_OPMODE_STANDBY;
     }
 
-    /* when the start-up to charging, we need to disabled rcp. */
-    ln8000_enable_rcp(info, 0);
-
     ret = ln8000_change_opmode(info, op_mode);
     if (ret) {
-        info->chg_en = false;
-        ln_err("failed to change opmode to %d (ret=%d)\n", op_mode, ret);
+        if (val) {
+            info->chg_en = false;
+            ln_err("failed to change opmode to %d (ret=%d)\n",
+                   op_mode, ret);
+            ln8000_change_opmode(info, LN8000_OPMODE_STANDBY);
+        } else {
+            ln_err("failed to stop charging (ret=%d)\n", ret);
+            /* Keep retrying standby until the hardware acks it. */
+            ln8000_force_standby(info, "stop charging failed");
+        }
         return ret;
     }
     msleep(10);
@@ -1245,15 +1275,23 @@ static int psy_chg_set_charging_enable(struct ln8000_info *info, int val)
         return -EAGAIN;
     }
 
-    info->chg_en = val ? true : false;
+    if (!val) {
+        info->chg_en = false;
+        info->low_iin_cnt = 0;
+        ln8000_enable_rcp(info, 0);
+        ln_info("op_mode=%d chg_en=%d\n", info->op_mode, info->chg_en);
+        return 0;
+    }
+
+    info->chg_en = true;
     info->low_iin_cnt = 0;
-    if (info->chg_en) {
-        /*
-         * Switching is confirmed: unconditionally arm reverse-current
-         * protection. The old heuristic only armed it in a narrow
-         * VIN - 2*VBAT window and used unsigned math, so a 9 V charge
-         * could run with RCP disabled and back-feed VBUS after unplug.
-         */
+    /*
+     * Switching is confirmed: unconditionally arm reverse-current
+     * protection. The old heuristic only armed it in a narrow
+     * VIN - 2*VBAT window and used unsigned math, so a 9 V charge
+     * could run with RCP disabled and back-feed VBUS after unplug.
+     */
+    {
         int rcp_ret = ln8000_enable_rcp(info, true);
 
         if (rcp_ret < 0) {
