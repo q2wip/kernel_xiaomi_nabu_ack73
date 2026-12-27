@@ -1021,8 +1021,22 @@ static int iris_hfi_gen1_set_resolution(struct iris_inst *inst, u32 plane)
 	else
 		fs.buffer_type = HFI_BUFFER_OUTPUT;
 
-	fs.width = inst->fmt_dst->fmt.pix_mp.width;
-	fs.height = inst->fmt_dst->fmt.pix_mp.height;
+	/*
+	 * Legacy VPU5 encoder firmware expects visible frame dimensions here;
+	 * padded NV12 geometry is supplied separately via
+	 * HFI_PROPERTY_PARAM_UNCOMPRESSED_PLANE_ACTUAL_INFO.  Sending the
+	 * 16-aligned fmt_dst size makes firmware treat the session as scaled
+	 * (e.g. 1920x1080 input vs 1920x1088 output) and assert in
+	 * venus_venc_hal.c before the first frame is encoded.
+	 */
+	if (inst->domain == ENCODER &&
+	    inst->core->iris_platform_data->legacy_vpu5) {
+		fs.width = inst->enc_scale_width;
+		fs.height = inst->enc_scale_height;
+	} else {
+		fs.width = inst->fmt_dst->fmt.pix_mp.width;
+		fs.height = inst->fmt_dst->fmt.pix_mp.height;
+	}
 
 	return hfi_gen1_set_property(inst, ptype, &fs, sizeof(fs));
 }
