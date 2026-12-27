@@ -841,10 +841,11 @@ static void ln8000_irq_sleep(struct ln8000_info *info, int suspend)
 static void ln8000_update_opmode(struct ln8000_info *info)
 {
     unsigned int op_mode;
-    u32 val;
+    u32 val = 0;
 
-    /* chack mode status */
-    ln8000_read_reg(info, LN8000_REG_SYS_STS, &val);
+    /* check mode status */
+    if (ln8000_read_reg(info, LN8000_REG_SYS_STS, &val) < 0)
+        return;
 
     if (val & LN8000_MASK_SHUTDOWN_STS) {
         op_mode = LN8000_OPMODE_STANDBY;
@@ -1060,6 +1061,14 @@ static void psy_chg_get_ti_alarm_status(struct work_struct *work)
     return;
 }
 
+static bool ln8000_is_delivering(struct ln8000_info *info)
+{
+    return info->chg_en &&
+           (info->pwr_status & LN8000_MASK_SWITCHING_ENABLED) &&
+           !(info->pwr_status &
+             (LN8000_MASK_STANDBY_STS | LN8000_MASK_SHUTDOWN_STS));
+}
+
 static int ln8000_charger_get_property(struct power_supply *psy,
                                        enum power_supply_property prop,
                                        union power_supply_propval *val)
@@ -1069,11 +1078,40 @@ static int ln8000_charger_get_property(struct power_supply *psy,
     switch (prop) {
     case POWER_SUPPLY_PROP_STATUS:
         ln8000_check_status(info);
-        val->intval = info->chg_en;
+        if (ln8000_is_delivering(info))
+            val->intval = POWER_SUPPLY_STATUS_CHARGING;
+        else if (!info->usb_present)
+            val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+        else
+            val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+        break;
+    case POWER_SUPPLY_PROP_ONLINE:
+        ln8000_check_status(info);
+        val->intval = ln8000_is_delivering(info) ? 1 : 0;
         break;
     case POWER_SUPPLY_PROP_PRESENT:
         val->intval = info->usb_present;
         break;
+    case POWER_SUPPLY_PROP_CURRENT_NOW: {
+        int iin;
+        int ret;
+
+        ret = ln8000_get_adc_data(info, LN8000_ADC_CH_IIN, &iin);
+        if (ret)
+            return ret;
+        val->intval = iin;
+        break;
+    }
+    case POWER_SUPPLY_PROP_VOLTAGE_NOW: {
+        int vin;
+        int ret;
+
+        ret = ln8000_get_adc_data(info, LN8000_ADC_CH_VIN, &vin);
+        if (ret)
+            return ret;
+        val->intval = vin;
+        break;
+    }
     case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
         val->intval = ln8000_get_vbat_float(info);
         break;
@@ -1093,6 +1131,7 @@ static int ln8000_charger_get_property(struct power_supply *psy,
 static int psy_chg_set_charging_enable(struct ln8000_info *info, int val)
 {
     int op_mode;
+    int ret;
 
     if (val) {
         ln_info("start charging\n");
@@ -1105,14 +1144,33 @@ static int psy_chg_set_charging_enable(struct ln8000_info *info, int val)
     /* when the start-up to charging, we need to disabled rcp. */
     ln8000_enable_rcp(info, 0);
 
-    ln8000_change_opmode(info, op_mode);
+    ret = ln8000_change_opmode(info, op_mode);
+    if (ret) {
+        info->chg_en = false;
+        ln_err("failed to change opmode to %d (ret=%d)\n", op_mode, ret);
+        return ret;
+    }
     msleep(10);
     ln8000_update_opmode(info);
 
     ln8000_print_regmap(info);
-    info->chg_en = val;
 
-    ln_info("op_mode=%d\n", info->op_mode);
+    if (val && info->op_mode != LN8000_OPMODE_SWITCHING) {
+        int actual_mode = info->op_mode;
+
+        /*
+         * VIN is not qualified for 2:1 switching (for example a 5 V
+         * adapter). Force standby and do not report a delivered charge.
+         */
+        ln8000_change_opmode(info, LN8000_OPMODE_STANDBY);
+        info->chg_en = false;
+        ln_info("charging requested but op_mode=%d, staying off\n",
+                actual_mode);
+        return -EAGAIN;
+    }
+
+    info->chg_en = val ? true : false;
+    ln_info("op_mode=%d chg_en=%d\n", info->op_mode, info->chg_en);
 
     return 0;
 }
@@ -1213,7 +1271,10 @@ static int ln8000_charger_is_writeable(struct power_supply *psy,
 
 static enum power_supply_property ln8000_charger_props[] = {
     POWER_SUPPLY_PROP_PRESENT,
+    POWER_SUPPLY_PROP_ONLINE,
     POWER_SUPPLY_PROP_STATUS,
+    POWER_SUPPLY_PROP_CURRENT_NOW,
+    POWER_SUPPLY_PROP_VOLTAGE_NOW,
     POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
     POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
     POWER_SUPPLY_PROP_MODEL_NAME,

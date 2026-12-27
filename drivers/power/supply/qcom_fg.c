@@ -29,7 +29,9 @@
 #define BATT_INFO_JEITA_WARM		0x164
 #define BATT_INFO_JEITA_HOT		0x165
 #define PARAM_ADDR_BATT_VOLTAGE		0x1a0
+#define PARAM_ADDR_BATT_VOLTAGE_CP	0x1a6
 #define PARAM_ADDR_BATT_CURRENT		0x1a2
+#define PARAM_ADDR_BATT_CURRENT_CP	0x1a8
 
 /* RRADC */
 #define ADC_RR_BATT_TEMP_LSB		0x288
@@ -69,6 +71,7 @@
 
 #define MEM_IF_TIMEOUT_MS		5000
 #define SRAM_ACCESS_RELEASE_DELAY_MS	500
+#define FG_MAX_READ_TRIES		5
 
 struct qcom_fg_chip;
 
@@ -747,6 +750,43 @@ static int qcom_fg_gen3_get_temperature(struct qcom_fg_chip *chip, int *val)
 	return 0;
 }
 
+/*
+ * IBATT/VBATT each have a primary and a shadow (checkpoint) register that must
+ * agree before the value is consumed. Retry a few times and fail if they never
+ * settle; on success @buf holds the matching primary data.
+ */
+static int qcom_fg_gen3_read_shadow_pair(struct qcom_fg_chip *chip, u16 addr,
+					 u16 addr_cp, u8 buf[2],
+					 const char *name)
+{
+	u8 buf_cp[2];
+	int ret, tries = 0;
+
+	while (tries < FG_MAX_READ_TRIES) {
+		ret = qcom_fg_read(chip, buf, addr, 2);
+		if (ret) {
+			dev_err(chip->dev, "Failed to read %s: %d\n", name,
+				ret);
+			return ret;
+		}
+
+		ret = qcom_fg_read(chip, buf_cp, addr_cp, 2);
+		if (ret) {
+			dev_err(chip->dev, "Failed to read %s CP: %d\n", name,
+				ret);
+			return ret;
+		}
+
+		if (buf[0] == buf_cp[0] && buf[1] == buf_cp[1])
+			return 0;
+
+		tries++;
+	}
+
+	dev_err(chip->dev, "%s: shadow registers do not match\n", name);
+	return -EINVAL;
+}
+
 /**
  * @brief qcom_fg_gen3_get_current() - Get current being drawn from battery
  *
@@ -760,15 +800,19 @@ static int qcom_fg_gen3_get_current(struct qcom_fg_chip *chip, int *val)
 	u8 readval[2];
 	int ret;
 
-	ret = qcom_fg_read(chip, readval, PARAM_ADDR_BATT_CURRENT, 2);
-	if (ret) {
-		dev_err(chip->dev, "Failed to read current: %d\n", ret);
+	ret = qcom_fg_gen3_read_shadow_pair(chip, PARAM_ADDR_BATT_CURRENT,
+					    PARAM_ADDR_BATT_CURRENT_CP,
+					    readval, "IBATT");
+	if (ret)
 		return ret;
-	}
 
 	//handle rev 1 too
 	temp = (s16)(readval[1] << 8 | readval[0]);
-	*val = div_s64((s64)temp * 488281, 1000);
+	/*
+	 * The FG reports discharge-positive current; power_supply ABI uses
+	 * positive for charging and negative for discharging.
+	 */
+	*val = -div_s64((s64)temp * 488281, 1000);
 
 	return 0;
 }
@@ -786,11 +830,11 @@ static int qcom_fg_gen3_get_voltage(struct qcom_fg_chip *chip, int *val)
 	u8 readval[2];
 	int ret;
 
-	ret = qcom_fg_read(chip, readval, PARAM_ADDR_BATT_VOLTAGE, 2);
-	if (ret) {
-		dev_err(chip->dev, "Failed to read voltage: %d\n", ret);
+	ret = qcom_fg_gen3_read_shadow_pair(chip, PARAM_ADDR_BATT_VOLTAGE,
+					    PARAM_ADDR_BATT_VOLTAGE_CP,
+					    readval, "VBATT");
+	if (ret)
 		return ret;
-	}
 
 	//handle rev 1 too
 	temp = readval[1] << 8 | readval[0];
@@ -959,9 +1003,9 @@ static int qcom_fg_get_property(struct power_supply *psy,
 				val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
 				break;
 			}
-			if (temp < 0)
+			if (temp > 0)
 				val->intval = POWER_SUPPLY_STATUS_CHARGING;
-			else if (temp > 0)
+			else if (temp < 0)
 				val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
 			else
 				val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
