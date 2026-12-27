@@ -902,7 +902,12 @@
 		compatible = "usb-c-connector";
 		vbus-supply = <&pm8150b_vbus>;
 
-		power-role = "dual";
+		/*
+		 * Keep the Type-C port sink-only until OTG source and VBUS
+		 * back-feed safety are separately validated.  Do not advertise
+		 * source PDOs or allow TCPM to turn on pm8150b_vbus.
+		 */
+		power-role = "sink";
 		data-role = "dual";
 		self-powered;
 
@@ -913,12 +918,6 @@
 		 * the FSA4480 into audio accessory mode on Ra/Ra attach.
 		 */
 		accessory-mode-audio;
-
-		/* USB 2.0 default source current until higher loads are validated. */
-		source-pdos = <PDO_FIXED(5000, 500,
-					 PDO_FIXED_DUAL_ROLE |
-					 PDO_FIXED_USB_COMM |
-					 PDO_FIXED_DATA_SWAP)>;
 
 		sink-pdos = <PDO_FIXED(5000, 3000,
 					 PDO_FIXED_DUAL_ROLE |

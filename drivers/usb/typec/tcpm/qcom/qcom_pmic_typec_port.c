@@ -10,9 +10,11 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/string_choices.h>
 #include <linux/usb/tcpm.h>
 #include <linux/usb/typec_mux.h>
@@ -174,6 +176,7 @@ struct pmic_typec_port {
 
 	struct regulator		*vdd_vbus;
 	bool				vbus_enabled;
+	bool				source_disabled;	/* sink-only port */
 	struct mutex			vbus_lock;		/* VBUS state serialization */
 
 	int				cc;
@@ -321,6 +324,48 @@ static int qcom_pmic_typec_port_vbus_toggle(struct pmic_typec_port *pmic_typec_p
 	return 0;
 }
 
+/*
+ * Ensure the PMIC VBUS/OTG source is actually off.  Checking the regulator
+ * hardware bit matters even when our cached vbus_enabled is false: the
+ * bootloader (or a failed enable) can leave the hardware OTG_EN bit set, and
+ * a stale VBUS source feeding a newly attached host is unsafe.
+ */
+static int qcom_pmic_typec_port_vbus_disable(struct pmic_typec_port *pmic_typec_port,
+					     bool *changed)
+{
+	bool was_enabled = pmic_typec_port->vbus_enabled;
+	int enabled, ret = 0;
+
+	if (was_enabled) {
+		ret = qcom_pmic_typec_port_vbus_toggle(pmic_typec_port, false);
+		if (ret)
+			dev_err(pmic_typec_port->dev,
+				"failed to disable VBUS regulator: %d\n", ret);
+		pmic_typec_port->vbus_enabled = false;
+		if (changed)
+			*changed = true;
+	}
+
+	enabled = regulator_is_enabled(pmic_typec_port->vdd_vbus);
+	if (enabled > 0) {
+		dev_warn(pmic_typec_port->dev,
+			 "VBUS regulator still enabled (sw=%d), forcing off\n",
+			 was_enabled);
+		ret = regulator_force_disable(pmic_typec_port->vdd_vbus);
+		if (ret)
+			dev_err(pmic_typec_port->dev,
+				"failed to force VBUS off: %d\n", ret);
+		else if (changed)
+			*changed = true;
+	} else if (enabled < 0) {
+		dev_err(pmic_typec_port->dev,
+			"failed to query VBUS regulator state: %d\n", enabled);
+		ret = enabled;
+	}
+
+	return ret;
+}
+
 static int qcom_pmic_typec_port_get_vbus(struct tcpc_dev *tcpc)
 {
 	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
@@ -338,21 +383,39 @@ static int qcom_pmic_typec_port_set_vbus(struct tcpc_dev *tcpc, bool on, bool si
 {
 	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
 	struct pmic_typec_port *pmic_typec_port = tcpm->pmic_typec_port;
+	bool changed = false;
 	int ret = 0;
 
 	mutex_lock(&pmic_typec_port->vbus_lock);
-	if (pmic_typec_port->vbus_enabled == on)
+
+	if (on && (sink || pmic_typec_port->source_disabled)) {
+		dev_err(tcpm->dev,
+			"refusing VBUS source enable (sink=%d source_disabled=%d)\n",
+			sink, pmic_typec_port->source_disabled);
+		qcom_pmic_typec_port_vbus_disable(pmic_typec_port, &changed);
+		ret = -EACCES;
+		goto done;
+	}
+
+	if (!on) {
+		ret = qcom_pmic_typec_port_vbus_disable(pmic_typec_port, &changed);
+		if (changed)
+			tcpm_vbus_change(tcpm->tcpm_port);
+		goto done;
+	}
+
+	if (pmic_typec_port->vbus_enabled)
 		goto done;
 
-	ret = qcom_pmic_typec_port_vbus_toggle(pmic_typec_port, on);
+	ret = qcom_pmic_typec_port_vbus_toggle(pmic_typec_port, true);
 	if (ret)
 		goto done;
 
-	pmic_typec_port->vbus_enabled = on;
+	pmic_typec_port->vbus_enabled = true;
 	tcpm_vbus_change(tcpm->tcpm_port);
 
 done:
-	dev_dbg(tcpm->dev, "set_vbus set: %d result %d\n", on, ret);
+	dev_dbg(tcpm->dev, "set_vbus set: %d sink: %d result %d\n", on, sink, ret);
 	mutex_unlock(&pmic_typec_port->vbus_lock);
 
 	return ret;
@@ -710,6 +773,7 @@ int qcom_pmic_typec_port_probe(struct platform_device *pdev,
 	struct pmic_typec_port_irq_data *irq_data;
 	struct pmic_typec_port *pmic_typec_port;
 	struct fwnode_handle *connector;
+	const char *role;
 	int i, ret, irq;
 
 	pmic_typec_port = devm_kzalloc(dev, sizeof(*pmic_typec_port), GFP_KERNEL);
@@ -729,6 +793,12 @@ int qcom_pmic_typec_port_probe(struct platform_device *pdev,
 	connector = device_get_named_child_node(dev, "connector");
 	if (!connector)
 		return -EINVAL;
+
+	if (!fwnode_property_read_string(connector, "power-role", &role) &&
+	    role && !strcmp(role, "sink")) {
+		pmic_typec_port->source_disabled = true;
+		dev_info(dev, "Type-C sink-only port: VBUS source disabled\n");
+	}
 
 	pmic_typec_port->vdd_vbus = devm_of_regulator_get_optional(dev,
 								   to_of_node(connector),
