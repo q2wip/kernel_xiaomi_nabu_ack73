@@ -670,9 +670,12 @@
 	qcom,dual-dsi-mode;
 	qcom,sync-dual-dsi;
 	qcom,master-dsi;
-	pinctrl-names = "default", "sleep";
-	pinctrl-0 = <&sde_dsi_active>;
-	pinctrl-1 = <&sde_dsi_suspend>;
+	/*
+	 * Do not attach a sleep pinctrl state pulling gpio6/7 (panel/touch
+	 * reset) down when the DSI host powers off: the NT36523 touch half
+	 * must stay out of reset for wake-gesture mode while the panel is off.
+	 * gpio6 is driven by the panel reset GPIO descriptor instead.
+	 */
 	status = "okay";
 
 	display_panel: panel@0 {
