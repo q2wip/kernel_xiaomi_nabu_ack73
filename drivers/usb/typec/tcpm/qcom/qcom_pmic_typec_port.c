@@ -399,7 +399,8 @@ static int qcom_pmic_typec_port_set_vbus(struct tcpc_dev *tcpc, bool on, bool si
 
 	if (!on) {
 		ret = qcom_pmic_typec_port_vbus_disable(pmic_typec_port, &changed);
-		if (changed)
+		/* tcpm_init_vbus() runs before tcpm->tcpm_port is assigned. */
+		if (changed && tcpm->tcpm_port)
 			tcpm_vbus_change(tcpm->tcpm_port);
 		goto done;
 	}
@@ -412,7 +413,8 @@ static int qcom_pmic_typec_port_set_vbus(struct tcpc_dev *tcpc, bool on, bool si
 		goto done;
 
 	pmic_typec_port->vbus_enabled = true;
-	tcpm_vbus_change(tcpm->tcpm_port);
+	if (tcpm->tcpm_port)
+		tcpm_vbus_change(tcpm->tcpm_port);
 
 done:
 	dev_dbg(tcpm->dev, "set_vbus set: %d sink: %d result %d\n", on, sink, ret);
