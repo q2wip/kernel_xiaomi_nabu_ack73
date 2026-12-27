@@ -61,6 +61,8 @@
 #define ICP_DEV_TYPE_TO_CLK_TYPE(dev_type) \
 	((dev_type == CAM_ICP_RES_TYPE_BPS) ? ICP_CLK_HW_BPS : ICP_CLK_HW_IPE)
 
+#define ICP_IPE_VIDEO_GUARD_SIZE (16 * SZ_1M)
+
 #ifdef CONFIG_MACH_XIAOMI_SM8150
 #define ICP_DEVICE_IDLE_TIMEOUT 3000
 #else
@@ -2214,6 +2216,12 @@ static void cam_icp_free_hfi_mem(void)
 	if (rc)
 		CAM_ERR(CAM_ICP, "failed to unreserve sec heap");
 
+	if (icp_hw_mgr.hfi_mem.video_guard.mem_handle) {
+		cam_mem_mgr_release_mem(&icp_hw_mgr.hfi_mem.video_guard);
+		memset(&icp_hw_mgr.hfi_mem.video_guard, 0,
+			sizeof(icp_hw_mgr.hfi_mem.video_guard));
+	}
+
 	cam_smmu_dealloc_qdss(icp_hw_mgr.iommu_hdl);
 	cam_mem_mgr_release_mem(&icp_hw_mgr.hfi_mem.qtbl);
 	cam_mem_mgr_release_mem(&icp_hw_mgr.hfi_mem.cmd_q);
@@ -2279,6 +2287,34 @@ static int cam_icp_alloc_sfr_mem(struct cam_mem_mgr_memory_desc *sfr)
 
 	*sfr = out;
 	CAM_DBG(CAM_ICP, "kva: %llX, iova: %x, hdl: %x, len: %lld",
+		out.kva, out.iova, out.mem_handle, out.len);
+
+	return rc;
+}
+
+static int cam_icp_alloc_video_guard_mem(struct cam_mem_mgr_memory_desc *guard)
+{
+	int rc;
+	struct cam_mem_mgr_request_desc alloc;
+	struct cam_mem_mgr_memory_desc out;
+
+	memset(&alloc, 0, sizeof(alloc));
+	memset(&out, 0, sizeof(out));
+	alloc.size = ICP_IPE_VIDEO_GUARD_SIZE;
+	alloc.align = 0;
+	/*
+	 * Allocate from the IO region instead of the tightly sized shared
+	 * region. This buffer is only a sink for stray IPE output writes.
+	 */
+	alloc.flags = CAM_MEM_FLAG_HW_READ_WRITE;
+	alloc.smmu_hdl = icp_hw_mgr.iommu_hdl;
+	rc = cam_mem_mgr_request_mem(&alloc, &out);
+	if (rc)
+		return rc;
+
+	*guard = out;
+	CAM_DBG(CAM_ICP,
+		"ipe video guard kva: %llX, iova: %x, hdl: %x, len: %lld",
 		out.kva, out.iova, out.mem_handle, out.len);
 
 	return rc;
@@ -2428,6 +2464,16 @@ static int cam_icp_allocate_hfi_mem(void)
 	if (rc) {
 		CAM_ERR(CAM_ICP, "Unable to allocate sec heap memory");
 		goto sec_heap_alloc_failed;
+	}
+
+	rc = cam_icp_alloc_video_guard_mem(&icp_hw_mgr.hfi_mem.video_guard);
+	if (rc) {
+		CAM_WARN(CAM_ICP,
+			"Unable to allocate IPE video guard memory, continuing: %d",
+			rc);
+		memset(&icp_hw_mgr.hfi_mem.video_guard, 0,
+			sizeof(icp_hw_mgr.hfi_mem.video_guard));
+		rc = 0;
 	}
 
 	rc = cam_icp_get_io_mem_info();
@@ -3684,6 +3730,7 @@ static int cam_icp_mgr_process_cmd_desc(struct cam_icp_hw_mgr *hw_mgr,
 	struct bps_frame_process_data *bps_frame_process_data = NULL;
 	struct frame_set *ipe_set = NULL;
 	struct frame_buffer *bps_bufs = NULL;
+	uint32_t video_guard_iova = hw_mgr->hfi_mem.video_guard.iova;
 
 	cmd_desc = (struct cam_cmd_buf_desc *)
 		((uint32_t *) &packet->payload + packet->cmd_buf_offset/4);
@@ -3759,6 +3806,22 @@ static int cam_icp_mgr_process_cmd_desc(struct cam_icp_hw_mgr *hw_mgr,
 				for (k = 0; k < MAX_NUM_OF_IMAGE_PLANES; k++) {
 					ipe_set->buffers[j].buf_ptr[k] = 0;
 					ipe_set->buffers[j].meta_buf_ptr[k] = 0;
+				}
+			}
+			/*
+			 * CamX keeps the IPE video output port configured even
+			 * when a request carries no buffer for it. Never expose a
+			 * zero IOVA to firmware: ICP firmware is mapped at IOVA 0,
+			 * so the IPE write engine would corrupt its code and page
+			 * tables. Patches overwrite this placeholder whenever a
+			 * real video output buffer is present in the request.
+			 */
+			if (video_guard_iova) {
+				for (k = 0; k < MAX_NUM_OF_IMAGE_PLANES; k++) {
+					ipe_set->buffers[IPE_OUTPUT_IMAGE_VIDEO].buf_ptr[k] =
+						video_guard_iova;
+					ipe_set->buffers[IPE_OUTPUT_IMAGE_VIDEO].meta_buf_ptr[k] =
+						video_guard_iova;
 				}
 			}
 		}
