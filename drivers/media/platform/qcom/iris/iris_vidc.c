@@ -712,6 +712,7 @@ static const struct vb2_ops iris_vb2_ops = {
 	.queue_setup                    = iris_vb2_queue_setup,
 	.start_streaming                = iris_vb2_start_streaming,
 	.stop_streaming                 = iris_vb2_stop_streaming,
+	.buf_finish                     = iris_vb2_buf_finish,
 	.buf_prepare                    = iris_vb2_buf_prepare,
 	.buf_out_validate               = iris_vb2_buf_out_validate,
 	.buf_queue                      = iris_vb2_buf_queue,

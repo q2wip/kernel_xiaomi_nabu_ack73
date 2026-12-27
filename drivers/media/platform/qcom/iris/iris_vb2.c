@@ -326,6 +326,31 @@ int iris_vb2_buf_prepare(struct vb2_buffer *vb)
 	return 0;
 }
 
+void iris_vb2_buf_finish(struct vb2_buffer *vb)
+{
+	struct iris_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
+	struct dma_buf *dbuf;
+	int ret;
+
+	if (!inst->core->iris_platform_data->legacy_vpu5 || inst->domain != ENCODER ||
+	    !V4L2_TYPE_IS_CAPTURE(vb->type) || vb->memory != VB2_MEMORY_DMABUF ||
+	    vb->state != VB2_BUF_STATE_DONE || !vb2_get_plane_payload(vb, 0))
+		return;
+
+	/* vb2 skips cache maintenance for imported DMA-BUFs. Make the
+	 * bitstream written by VPU5 visible before Codec2 reads it.
+	 */
+	dbuf = vb->planes[0].dbuf;
+	ret = dma_buf_begin_cpu_access(dbuf, DMA_FROM_DEVICE);
+	if (!ret)
+		ret = dma_buf_end_cpu_access(dbuf, DMA_FROM_DEVICE);
+	if (ret) {
+		dev_err_ratelimited(inst->core->dev, "bitstream sync failed: %d\n", ret);
+		to_vb2_v4l2_buffer(vb)->flags |= V4L2_BUF_FLAG_ERROR;
+		vb2_set_plane_payload(vb, 0, 0);
+	}
+}
+
 int iris_vb2_buf_out_validate(struct vb2_buffer *vb)
 {
 	struct vb2_v4l2_buffer *v4l2_buf = to_vb2_v4l2_buffer(vb);
