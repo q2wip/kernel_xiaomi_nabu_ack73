@@ -9,7 +9,9 @@
 #include "iris_vpu_buffer.h"
 
 #include <linux/dma-mapping.h>
+#include <linux/math64.h>
 #include <linux/soc/qcom/llcc-qcom.h>
+#include <linux/time.h>
 #include <media/v4l2-mem2mem.h>
 
 static u32 iris_hfi_gen1_buf_type_from_driver(enum iris_buffer_type buffer_type)
@@ -468,13 +470,25 @@ static int iris_hfi_gen1_queue_input_buffer(struct iris_inst *inst, struct iris_
 {
 	struct hfi_session_empty_buffer_compressed_pkt com_ip_pkt = {0};
 	struct hfi_session_empty_buffer_uncompressed_pkt uncom_ip_pkt = {0};
+	u64 timestamp = buf->timestamp;
+
+	/*
+	 * Legacy VPU5 encoder HFI carries buffer timestamps in microseconds.
+	 * Passing V4L2 nanoseconds makes firmware rate control see each frame
+	 * as much longer than it is, driving QP to the floor and bitrate far
+	 * above the configured target. Convert at the HFI boundary and restore
+	 * ns on completion.
+	 */
+	if (inst->core->iris_platform_data->legacy_vpu5 &&
+	    inst->domain == ENCODER)
+		timestamp = div_u64(timestamp, NSEC_PER_USEC);
 
 	if (inst->domain == DECODER) {
 		com_ip_pkt.shdr.hdr.size = sizeof(struct hfi_session_empty_buffer_compressed_pkt);
 		com_ip_pkt.shdr.hdr.pkt_type = HFI_CMD_SESSION_EMPTY_BUFFER;
 		com_ip_pkt.shdr.session_id = inst->session_id;
-		com_ip_pkt.time_stamp_hi = upper_32_bits(buf->timestamp);
-		com_ip_pkt.time_stamp_lo = lower_32_bits(buf->timestamp);
+		com_ip_pkt.time_stamp_hi = upper_32_bits(timestamp);
+		com_ip_pkt.time_stamp_lo = lower_32_bits(timestamp);
 		com_ip_pkt.flags = 0;
 		com_ip_pkt.mark_target = 0;
 		com_ip_pkt.mark_data = 0;
@@ -490,8 +504,8 @@ static int iris_hfi_gen1_queue_input_buffer(struct iris_inst *inst, struct iris_
 			sizeof(struct hfi_session_empty_buffer_uncompressed_pkt);
 		uncom_ip_pkt.shdr.hdr.pkt_type = HFI_CMD_SESSION_EMPTY_BUFFER;
 		uncom_ip_pkt.shdr.session_id = inst->session_id;
-		uncom_ip_pkt.time_stamp_hi = upper_32_bits(buf->timestamp);
-		uncom_ip_pkt.time_stamp_lo = lower_32_bits(buf->timestamp);
+		uncom_ip_pkt.time_stamp_hi = upper_32_bits(timestamp);
+		uncom_ip_pkt.time_stamp_lo = lower_32_bits(timestamp);
 		uncom_ip_pkt.view_id = 0;
 		uncom_ip_pkt.flags = buf->flags;
 		uncom_ip_pkt.mark_target = 0;
