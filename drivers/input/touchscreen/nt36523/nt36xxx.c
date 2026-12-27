@@ -119,6 +119,15 @@ static int nvt_send_host_cmd(uint8_t cmd)
 	uint8_t buf[2] = { EVENT_MAP_HOST_CMD, cmd };
 	int ret;
 
+	/* The host command register lives in the event buffer page; do not
+	 * rely on whatever page the last event read or firmware download left
+	 * selected (same sequence as disable_pen_input_device()). */
+	ret = nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_HOST_CMD);
+	if (ret) {
+		NVT_ERR("set host cmd page failed: %d\n", ret);
+		return ret;
+	}
+
 	ret = CTP_SPI_WRITE(ts->client, buf, sizeof(buf));
 	if (ret)
 		NVT_ERR("send host cmd 0x%02X failed: %d\n", cmd, ret);
@@ -1773,7 +1782,14 @@ static int32_t nvt_ts_suspend(struct device *dev)
 	bTouchIsAwake = 0;
 
 	if (ts->db_wakeup) {
-		/*---write command to enter "wakeup gesture mode"---*/
+		/*
+		 * The panel powerdown callback already sent the early gesture
+		 * command before DSI off/sleep (4.14 R_EARLY timing). Re-arm here
+		 * now that the panel is actually off so a lost early write or a
+		 * sleep command that clears gesture mode cannot leave the TDDI
+		 * out of wake-gesture mode; do not let gesture_armed skip this.
+		 */
+		ts->gesture_armed = false;
 		if (nvt_enable_doubleclick_locked())
 			NVT_ERR("failed to enable wakeup gesture\n");
 		nvt_set_irq_wake_locked(true);
@@ -1818,6 +1834,7 @@ return:
 static int32_t nvt_ts_resume(struct device *dev)
 {
 	int32_t ret = 0;
+	int32_t rek_ret;
 	bool irq_on;
 
 	mutex_lock(&ts->state_lock);
@@ -1873,6 +1890,17 @@ static int32_t nvt_ts_resume(struct device *dev)
 	if (ret) {
 		NVT_ERR("download firmware failed (%d)\n", ret);
 		nvt_check_fw_reset_state(RESET_STATE_REK);
+	} else {
+		/*
+		 * 4.14 waits for the ReK baseline state after the firmware
+		 * download before re-enabling pen input. Bound the wait so a
+		 * stuck IC cannot block unblank indefinitely.
+		 */
+		rek_ret = nvt_check_fw_reset_state_tries(RESET_STATE_REK,
+							 50, true /* quiet */);
+		if (rek_ret)
+			NVT_LOG("reset-state still pending after update (%d)\n",
+				rek_ret);
 	}
 	ts->fw_pending = ret != 0;
 
