@@ -97,6 +97,7 @@ static int qcom_usb_vbus_regulator_probe(struct platform_device *pdev)
 	struct regmap *regmap;
 	struct regulator_config config = { };
 	struct regulator_init_data *init_data;
+	unsigned int otg;
 	int ret;
 	u32 base;
 
@@ -114,6 +115,31 @@ static int qcom_usb_vbus_regulator_probe(struct platform_device *pdev)
 	if (!regmap) {
 		dev_err(dev, "Failed to get regmap\n");
 		return -ENOENT;
+	}
+
+	/*
+	 * Select software VBUS control and force OTG off at probe.  The
+	 * bootloader may have left the OTG boost enabled; a stale VBUS source
+	 * must never be allowed to feed an attached host.
+	 */
+	ret = regmap_update_bits(regmap, base + data->otg_cfg,
+				 data->otg_en_src_cfg, 0);
+	if (ret) {
+		dev_err(dev, "failed to configure software VBUS control: %d\n",
+			ret);
+		return ret;
+	}
+
+	if (!regmap_read(regmap, base + data->cmd_otg, &otg)) {
+		otg &= OTG_EN;
+		if (otg)
+			dev_warn(dev,
+				 "VBUS OTG was enabled at probe, forcing off\n");
+	}
+	ret = regmap_update_bits(regmap, base + data->cmd_otg, OTG_EN, 0);
+	if (ret) {
+		dev_err(dev, "failed to force VBUS off at probe: %d\n", ret);
+		return ret;
 	}
 
 	rdesc = devm_kzalloc(dev, sizeof(*rdesc), GFP_KERNEL);
@@ -156,9 +182,6 @@ static int qcom_usb_vbus_regulator_probe(struct platform_device *pdev)
 		dev_err(dev, "not able to register vbus reg %d\n", ret);
 		return ret;
 	}
-
-	/* Disable HW logic for VBUS enable */
-	regmap_update_bits(regmap, base + data->otg_cfg, data->otg_en_src_cfg, 0);
 
 	return 0;
 }

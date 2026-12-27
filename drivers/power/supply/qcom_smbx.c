@@ -77,6 +77,8 @@ enum smb_generation {
 #define SMB5_CHARGE_RCHG_SOC_THRESHOLD_CFG_REG		0x7D
 #define SMB5_CHARGE_RCHG_SOC_THRESHOLD_CFG_MASK		GENMASK(7, 0)
 
+#define CMD_OTG						0x140
+#define OTG_EN_BIT					BIT(0)
 #define OTG_CFG						0x153
 #define OTG_EN_SRC_CFG_BIT				BIT(1)
 
@@ -817,8 +819,9 @@ static const struct smb_init_register smb5_init_seq[] = {
 	{ .addr = SMB5_TYPE_C_DEBUG_ACCESS_SINK,
 	  .mask = SMB5_TYPEC_DEBUG_ACCESS_SINK_MASK,
 	  .val = 0x17 },
-	/* Configure VBUS for software control */
+	/* Configure VBUS for software control and force OTG/boost off. */
 	{ .addr = OTG_CFG, .mask = OTG_EN_SRC_CFG_BIT, .val = 0 },
+	{ .addr = CMD_OTG, .mask = OTG_EN_BIT, .val = 0 },
 	/*
 	 * Recharge when State Of Charge drops below 98%.
 	 */
