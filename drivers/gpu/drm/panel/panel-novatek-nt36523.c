@@ -1360,6 +1360,11 @@ static int nt36523_unprepare(struct drm_panel *panel)
 	struct panel_info *pinfo = to_panel_info(panel);
 
 	if (READ_ONCE(nt36523_doubleclick_enabled)) {
+		/*
+		 * Keep vddio on and explicitly leave reset deasserted so the TDDI
+		 * stays powered in wake-gesture mode while the display is off.
+		 */
+		gpiod_set_value_cansleep(pinfo->reset_gpio, 0);
 		pinfo->power_kept = true;
 		return 0;
 	}
