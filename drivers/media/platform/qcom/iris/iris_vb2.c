@@ -61,6 +61,9 @@ static int iris_check_resolution_supported(struct iris_inst *inst)
 	max_width = caps->max_frame_width;
 	min_height = caps->min_frame_height;
 	max_height = caps->max_frame_height;
+	if (inst->domain == ENCODER && inst->codec == V4L2_PIX_FMT_H264 &&
+	    inst->core->iris_platform_data->legacy_vpu5)
+		min_width = min_height = 96;
 
 	if (!(min_width <= width && width <= max_width) ||
 	    !(min_height <= height && height <= max_height))
@@ -324,6 +327,31 @@ int iris_vb2_buf_prepare(struct vb2_buffer *vb)
 	}
 
 	return 0;
+}
+
+void iris_vb2_buf_finish(struct vb2_buffer *vb)
+{
+	struct iris_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
+	struct dma_buf *dbuf;
+	int ret;
+
+	if (!inst->core->iris_platform_data->legacy_vpu5 || inst->domain != ENCODER ||
+	    !V4L2_TYPE_IS_CAPTURE(vb->type) || vb->memory != VB2_MEMORY_DMABUF ||
+	    vb->state != VB2_BUF_STATE_DONE || !vb2_get_plane_payload(vb, 0))
+		return;
+
+	/* vb2 skips cache maintenance for imported DMA-BUFs. Make the
+	 * bitstream written by VPU5 visible before Codec2 reads it.
+	 */
+	dbuf = vb->planes[0].dbuf;
+	ret = dma_buf_begin_cpu_access(dbuf, DMA_FROM_DEVICE);
+	if (!ret)
+		ret = dma_buf_end_cpu_access(dbuf, DMA_FROM_DEVICE);
+	if (ret) {
+		dev_err_ratelimited(inst->core->dev, "bitstream sync failed: %d\n", ret);
+		to_vb2_v4l2_buffer(vb)->flags |= V4L2_BUF_FLAG_ERROR;
+		vb2_set_plane_payload(vb, 0, 0);
+	}
 }
 
 int iris_vb2_buf_out_validate(struct vb2_buffer *vb)

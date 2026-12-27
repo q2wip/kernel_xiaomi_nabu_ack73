@@ -490,6 +490,11 @@ void iris_session_init_caps(struct iris_core *core)
 		core->inst_fw_caps_enc[cap_id].min = caps[i].min;
 		core->inst_fw_caps_enc[cap_id].max = caps[i].max;
 		core->inst_fw_caps_enc[cap_id].step_or_mask = caps[i].step_or_mask;
+		if (core->iris_platform_data->legacy_vpu5 && cap_id == LEVEL_H264) {
+			core->inst_fw_caps_enc[cap_id].max = V4L2_MPEG_VIDEO_H264_LEVEL_5_2;
+			core->inst_fw_caps_enc[cap_id].step_or_mask |=
+				BIT(V4L2_MPEG_VIDEO_H264_LEVEL_5_2);
+		}
 		core->inst_fw_caps_enc[cap_id].value = caps[i].value;
 		core->inst_fw_caps_enc[cap_id].flags = caps[i].flags;
 		core->inst_fw_caps_enc[cap_id].hfi_id = caps[i].hfi_id;
@@ -626,6 +631,9 @@ int iris_set_profile_level_gen1(struct iris_inst *inst, enum platform_inst_fw_ca
 	if (inst->codec == V4L2_PIX_FMT_H264) {
 		pl.profile = inst->fw_caps[PROFILE_H264].value;
 		pl.level = inst->fw_caps[LEVEL_H264].value;
+		/* VPU5 HFI AVC levels are single-bit flags, V4L2 uses indices. */
+		if (inst->domain == ENCODER && inst->core->iris_platform_data->legacy_vpu5)
+			pl.level = BIT(pl.level);
 	} else {
 		pl.profile = inst->fw_caps[PROFILE_HEVC].value;
 		pl.level = inst->fw_caps[LEVEL_HEVC].value;

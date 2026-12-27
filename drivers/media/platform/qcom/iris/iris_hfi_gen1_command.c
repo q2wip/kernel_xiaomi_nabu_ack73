@@ -1002,6 +1002,16 @@ static int iris_hfi_gen1_set_resolution(struct iris_inst *inst, u32 plane)
 		fs.width = inst->fmt_src->fmt.pix_mp.width;
 		fs.height = inst->fmt_src->fmt.pix_mp.height;
 
+		/* VPU5 stores the padded NV12 geometry in PLANE_ACTUAL_INFO.
+		 * Don't request a scale from padded dimensions to the visible
+		 * frame for an unscaled encode with an origin-aligned crop.
+		 */
+		if (inst->domain == ENCODER && inst->core->iris_platform_data->legacy_vpu5 &&
+		    inst->crop.width == inst->enc_raw_width && inst->crop.height == inst->enc_raw_height) {
+			fs.width = inst->crop.width;
+			fs.height = inst->crop.height;
+		}
+
 		ret = hfi_gen1_set_property(inst, ptype, &fs, sizeof(fs));
 		if (ret)
 			return ret;

@@ -32,8 +32,13 @@ static u64 iris_vpu2_calc_freq(struct iris_inst *inst, size_t data_size)
 	vpp_freq += vpp_freq / 20;
 	vsp_freq = mbs_per_second * caps->mb_cycles_vsp;
 
-	/* 10 / 7 is overhead factor */
-	vsp_freq += ((fps * data_size * 8) * 10) / 7;
+	/* On VPU5 the encoder input is raw YUV. VSP processes the
+	 * compressed bitstream, so vote from the configured bitrate.
+	 */
+	if (inst->domain == ENCODER && inst->core->iris_platform_data->legacy_vpu5)
+		vsp_freq += (unsigned long)inst->fw_caps[BITRATE].value * 10 / 7;
+	else
+		vsp_freq += ((fps * data_size * 8) * 10) / 7;
 
 	return max(vpp_freq, vsp_freq);
 }
