@@ -17,6 +17,7 @@
 #include <linux/property.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
+#include <linux/string.h>
 #include <linux/types.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
@@ -92,7 +93,11 @@
 #define PROFILE_INTEGRITY_WORD			299
 #define PROFILE_LEN				416
 #define PROFILE_LOAD_BIT			BIT(0)
+#define BOOTLOADER_LOAD_BIT			BIT(1)
+#define BOOTLOADER_RESTART_BIT			BIT(2)
 #define HLOS_RESTART_BIT			BIT(3)
+#define FIRST_PROFILE_LOAD_BIT			BIT(4)
+#define PROFILE_COMP_LEN			24
 #define SYS_CONFIG_WORD				60
 #define FIRST_LOG_CURRENT_V2_WORD		471
 #define BATT_SOC_RESTART_OFF			0x48
@@ -2072,12 +2077,35 @@ static void qcom_fg_gen4_restart_soc(struct qcom_fg_chip *chip)
 			 "Failed to clear FG restart request: %d\n", ret);
 }
 
+static bool qcom_fg_profile_integrity_valid(u8 val)
+{
+	static const u8 valid_values[] = {
+		HLOS_RESTART_BIT,
+		BOOTLOADER_LOAD_BIT,
+		BOOTLOADER_LOAD_BIT | BOOTLOADER_RESTART_BIT,
+		BOOTLOADER_RESTART_BIT | HLOS_RESTART_BIT,
+		BOOTLOADER_LOAD_BIT | FIRST_PROFILE_LOAD_BIT,
+		BOOTLOADER_LOAD_BIT | BOOTLOADER_RESTART_BIT |
+			FIRST_PROFILE_LOAD_BIT,
+		HLOS_RESTART_BIT | BOOTLOADER_RESTART_BIT |
+			FIRST_PROFILE_LOAD_BIT,
+	};
+	int i;
+
+	val &= ~PROFILE_LOAD_BIT;
+	for (i = 0; i < ARRAY_SIZE(valid_values); i++)
+		if (val == valid_values[i])
+			return true;
+	return false;
+}
+
 static int qcom_fg_gen4_load_profile(struct qcom_fg_chip *chip)
 {
 	struct device_node *node = chip->dev->of_node;
 	const u8 *data;
 	int ret, len;
-	u8 val, cfg, zero[2] = {};
+	u8 val = 0, cfg, zero[2] = {};
+	u8 cached[PROFILE_COMP_LEN];
 
 	data = of_get_property(node, "qcom,fg-profile-data", &len);
 	if (!data) {
@@ -2091,6 +2119,21 @@ static int qcom_fg_gen4_load_profile(struct qcom_fg_chip *chip)
 			"Battery profile incorrect size: %d (expected %d)\n",
 			len, PROFILE_LEN);
 		return -EINVAL;
+	}
+
+	/*
+	 * Match 4.14: if the FG already has the same profile loaded (first
+	 * 24 bytes identify the profile), do not rewrite it or restart SOC.
+	 */
+	if (!qcom_fg_gen4_sram_read(chip, PROFILE_LOAD_WORD, 0, cached,
+				    sizeof(cached)) &&
+	    !qcom_fg_gen4_sram_read(chip, PROFILE_INTEGRITY_WORD, 0,
+				    &val, 1) &&
+	    (val & PROFILE_LOAD_BIT) &&
+	    qcom_fg_profile_integrity_valid(val) &&
+	    !memcmp(cached, data, sizeof(cached))) {
+		dev_info(chip->dev, "Battery profile already loaded\n");
+		return 0;
 	}
 
 	/* Mirror the 4.14 profile-load handshake with the FG firmware. */
