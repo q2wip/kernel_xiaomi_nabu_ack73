@@ -191,6 +191,13 @@ enum smb_generation {
 #define USBIN_CMD_IL					0x340
 #define USBIN_SUSPEND_BIT				BIT(0)
 
+/* SMB5 USBIN (USBIN_BASE = 0x1300 -> offsets relative to chip base 0x1000) */
+#define USBIN_INT_LATCHED_CLR				0x314
+#define USBIN_ADAPTER_ALLOW_OVERRIDE			0x344
+#define USBIN_ADAPTER_ALLOW_CFG				0x360
+#define USBIN_ADAPTER_ALLOW_5V_TO_12V			12
+#define USBIN_ADAPTER_ALLOW_OVERRIDE_CONTINUOUS		BIT(3)
+
 #define SDP_CURRENT_UA					1500000	/* nabu: solo USB-C, i caricatori risultano spesso SDP; AICL protegge le sorgenti deboli */
 #define CDP_CURRENT_UA					1500000
 #define DCP_CURRENT_UA					1500000
@@ -207,14 +214,15 @@ enum smb_generation {
 #define SMB_CURRENT_STEP(chip) ((chip)->gen == SMB5 ? SMB5_CURRENT_SCALE_FACTOR : CURRENT_SCALE_FACTOR)
 /* clang-format on */
 
+/* bit2:0 encoding of BATTERY_CHARGER_STATUS_1, per smb5-reg.h */
 enum charger_status {
-	TRICKLE_CHARGE = 0,
+	INHIBIT_CHARGE = 0,
+	TRICKLE_CHARGE,
 	PRE_CHARGE,
-	FAST_CHARGE,
 	FULLON_CHARGE,
 	TAPER_CHARGE,
 	TERMINATE_CHARGE,
-	INHIBIT_CHARGE,
+	PAUSE_CHARGE,
 	DISABLE_CHARGE,
 };
 
@@ -400,22 +408,24 @@ static int smb_get_prop_status(struct smb_chip *chip, int *val)
 	switch (stat) {
 	case TRICKLE_CHARGE:
 	case PRE_CHARGE:
-	case FAST_CHARGE:
 	case FULLON_CHARGE:
 	case TAPER_CHARGE:
 		*val = POWER_SUPPLY_STATUS_CHARGING;
-		return rc;
+		break;
+	case TERMINATE_CHARGE:
+		*val = POWER_SUPPLY_STATUS_FULL;
+		break;
+	case INHIBIT_CHARGE:
+	case PAUSE_CHARGE:
 	case DISABLE_CHARGE:
 		*val = POWER_SUPPLY_STATUS_NOT_CHARGING;
-		return rc;
-	case TERMINATE_CHARGE:
-	case INHIBIT_CHARGE:
-		*val = POWER_SUPPLY_STATUS_FULL;
-		return rc;
+		break;
 	default:
 		*val = POWER_SUPPLY_STATUS_UNKNOWN;
-		return rc;
+		break;
 	}
+
+	return 0;
 }
 
 static inline int smb_get_current_limit(struct smb_chip *chip,
@@ -455,6 +465,17 @@ static void smb_status_change_work(struct work_struct *work)
 	smb_get_prop_usb_online(chip, &usb_online);
 	if (!usb_online)
 		return;
+
+	/*
+	 * USBIN latched interrupt bits are write-1-to-clear. Drop any stale
+	 * OV/UV latch left by the bootloader or a previous contract so it
+	 * cannot keep the input path gated off after VBUS is healthy again.
+	 */
+	rc = regmap_write(chip->regmap, chip->base + USBIN_INT_LATCHED_CLR,
+			  0xff);
+	if (rc < 0)
+		dev_warn(chip->dev, "failed to clear latched USBIN IRQs: %d\n",
+			 rc);
 
 	for (count = 0; count < 3; count++) {
 		dev_dbg(chip->dev, "get charger type retry %d\n", count);
@@ -614,9 +635,21 @@ static int smb_get_property(struct power_supply *psy,
 		return 0;
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
 		return smb_get_current_limit(chip, &val->intval);
-	case POWER_SUPPLY_PROP_CURRENT_NOW:
-		return smb_get_iio_chan(chip, chip->usb_in_i_chan,
-					 &val->intval);
+	case POWER_SUPPLY_PROP_CURRENT_NOW: {
+		int ret;
+
+		ret = smb_get_iio_chan(chip, chip->usb_in_i_chan,
+				       &val->intval);
+		if (!ret) {
+			/*
+			 * PM8150B USBIN_I is an ADC voltage sense channel with a
+			 * 0.2 V/A (buck) transimpedance scale; IIO reports the
+			 * processed sense value in uV, so convert to uA.
+			 */
+			val->intval *= 5;
+		}
+		return ret;
+	}
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 		/* ADC5 USB_IN_V_16 already applies the 1/16 prescale in IIO. */
 		return smb_get_iio_chan(chip, chip->usb_in_v_chan,
@@ -810,6 +843,18 @@ static const struct smb_init_register smb5_init_seq[] = {
 	{ .addr = USBIN_LOAD_CFG,
 	  .mask = ICL_OVERRIDE_AFTER_APSD_BIT,
 	  .val = 0 },
+	/*
+	 * Widen the USBIN OVP comparator window from the bootloader 5 V-only
+	 * default to 5-12 V and allow the continuous PD/PPS range. Without
+	 * this a 9 V contract can latch an input overvoltage and gate charging
+	 * off until the latch is cleared.
+	 */
+	{ .addr = USBIN_ADAPTER_ALLOW_CFG,
+	  .mask = 0xff,
+	  .val = USBIN_ADAPTER_ALLOW_5V_TO_12V },
+	{ .addr = USBIN_ADAPTER_ALLOW_OVERRIDE,
+	  .mask = 0xff,
+	  .val = USBIN_ADAPTER_ALLOW_OVERRIDE_CONTINUOUS },
 	/* Disable watchdog */
 	{ .addr = SNARL_BARK_BITE_WD_CFG, .mask = 0xff, .val = 0 },
 	{ .addr = WD_CFG,
