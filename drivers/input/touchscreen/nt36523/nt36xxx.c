@@ -157,10 +157,15 @@ static void nvt_panel_powerdown_cb(void)
 	if (!ts || !ts->client)
 		return;
 
-	mutex_lock(&ts->state_lock);
-	if (ts->db_wakeup && READ_ONCE(bTouchIsAwake))
-		nvt_enable_doubleclick_locked();
-	mutex_unlock(&ts->state_lock);
+	/*
+	 * Run the whole touch suspend before the panel sends DCS Display
+	 * Off / Sleep In, while the DSI video clock is still active.  The
+	 * NT36523 is a TDDI: 0x13 must be written before display sleep and
+	 * the host must already be in its suspended state (bTouchIsAwake=0,
+	 * IRQ wake armed) when the display turns off.  The DRM notifier later
+	 * invokes nvt_ts_suspend() again; it is idempotent.
+	 */
+	nvt_ts_suspend(&ts->client->dev);
 }
 
 /*******************************************************
@@ -1783,13 +1788,12 @@ static int32_t nvt_ts_suspend(struct device *dev)
 
 	if (ts->db_wakeup) {
 		/*
-		 * The panel powerdown callback already sent the early gesture
-		 * command before DSI off/sleep (4.14 R_EARLY timing). Re-arm here
-		 * now that the panel is actually off so a lost early write or a
-		 * sleep command that clears gesture mode cannot leave the TDDI
-		 * out of wake-gesture mode; do not let gesture_armed skip this.
+		 * Normally the panel powerdown callback has already run this
+		 * function and armed wake-gesture mode once before DCS display
+		 * off/sleep.  Keep this path as a single-shot fallback (for
+		 * displays that blank without the callback) instead of
+		 * re-sending 0x13 after the panel is already off.
 		 */
-		ts->gesture_armed = false;
 		if (nvt_enable_doubleclick_locked())
 			NVT_ERR("failed to enable wakeup gesture\n");
 		nvt_set_irq_wake_locked(true);
