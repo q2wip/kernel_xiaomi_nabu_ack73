@@ -4,6 +4,7 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/time.h>
 #include <media/v4l2-mem2mem.h>
 
 #include "iris_hfi_gen1.h"
@@ -519,6 +520,9 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 	if (filled_len) {
 		timestamp_us = timestamp_hi;
 		timestamp_us = (timestamp_us << 32) | timestamp_lo;
+		if (inst->core->iris_platform_data->legacy_vpu5 &&
+		    inst->domain == ENCODER)
+			timestamp_us *= NSEC_PER_USEC;
 	} else {
 		if (inst->domain == DECODER && uncom_pkt->stream_id == 1 &&
 		    !inst->last_buffer_dequeued) {
