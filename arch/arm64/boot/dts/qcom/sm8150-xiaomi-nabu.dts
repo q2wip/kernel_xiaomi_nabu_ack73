@@ -562,7 +562,7 @@
 		};
 	};
 
-	ln8000_charger@51 {
+	nabu_cp: ln8000_charger@51 {
 		compatible = "lionsemi,ln8000";
 		reg = <0x51>;
 
@@ -571,6 +571,8 @@
 		irq-gpios = <&tlmm 36 0x2002>;
 
 		usb-tcpm = <&pm8150b_typec>;
+		fuel-gauge = <&pm8150b_fg>;
+		xiaomi,switch-charger = <&pm8150b_charger>;
 
 		ln8000_charger,bat-ovp-threshold = <4560>;
 		ln8000_charger,bat-ovp-alarm-threshold = <4525>;
@@ -580,13 +582,8 @@
 		ln8000_charger,bus-ocp-alarm-threshold = <3500>;
 		ln8000_charger,ntc-alarm-cfg  = <226>;
 
-		ln8000_charger,tdie-prot-disable;
 		ln8000_charger,tbus-mon-disable;
 		ln8000_charger,tbat-mon-disable;
-		ln8000_charger,iin-ocp-disable;
-		ln8000_charger,iin-reg-disable;
-		ln8000_charger,tdie-reg-disable;
-		ln8000_charger,vbat-reg-disable;
 	};
 };
 
@@ -898,6 +895,7 @@
 };
 
 &pm8150b_typec {
+	xiaomi,charge-pump = <&nabu_cp>;
 	vdd-pdphy-supply = <&vreg_l2a_3p1>;
 	status = "okay";
 
@@ -905,12 +903,7 @@
 		compatible = "usb-c-connector";
 		vbus-supply = <&pm8150b_vbus>;
 
-		/*
-		 * Keep the Type-C port sink-only until OTG source and VBUS
-		 * back-feed safety are separately validated.  Do not advertise
-		 * source PDOs or allow TCPM to turn on pm8150b_vbus.
-		 */
-		power-role = "sink";
+		power-role = "dual";
 		data-role = "dual";
 		self-powered;
 
@@ -922,18 +915,21 @@
 		 */
 		accessory-mode-audio;
 
+		/* S77 OTG default current. PM8150B DRP prefers a sink. */
+		source-pdos = <PDO_FIXED(5000, 500,
+					 PDO_FIXED_DUAL_ROLE |
+					 PDO_FIXED_USB_COMM |
+					 PDO_FIXED_DATA_SWAP)>;
+
 		sink-pdos = <PDO_FIXED(5000, 3000,
 					 PDO_FIXED_DUAL_ROLE |
 					 PDO_FIXED_USB_COMM |
 					 PDO_FIXED_DATA_SWAP)
-					 PDO_FIXED(9000, 3000,
-					 PDO_FIXED_DUAL_ROLE |
-					 PDO_FIXED_USB_COMM |
-					 PDO_FIXED_DATA_SWAP)
-					 PDO_VAR(5000, 9000, 3000)
-					 PDO_PPS_APDO(5000, 12000, 3000)>;
+					 PDO_FIXED(9000, 2000, 0)
+					 PDO_PPS_APDO(5000, 10000, 3000)>;
 
-		op-sink-microwatt = <33000000>;
+		/* TCPM treats this as minimum operating power, including PPS. */
+		op-sink-microwatt = <2500000>;
 
 		ports {
 			#address-cells = <1>;
@@ -1462,6 +1458,7 @@
 &{/soc@0/spmi@c440000/pmic@2} {
 	pm8150b_charger: charger@1000 {
 		compatible = "qcom,pm8150b-charger";
+		power-supplies = <&pm8150b_typec>;
 		reg = <0x1000>;
 
 		interrupts = <0x2 0x13 0x4 IRQ_TYPE_EDGE_BOTH>,

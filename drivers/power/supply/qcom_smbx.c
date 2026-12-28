@@ -108,7 +108,7 @@ enum smb_generation {
 #define AUTO_SRC_DETECT_BIT				BIT(3)
 #define HVDCP_EN_BIT					BIT(2)
 
-#define USBIN_LOAD_CFG					0x65
+#define USBIN_LOAD_CFG					0x365
 #define ICL_OVERRIDE_AFTER_APSD_BIT			BIT(4)
 
 #define USBIN_ICL_OPTIONS				0x366
@@ -266,6 +266,10 @@ struct smb_chip {
 	struct iio_channel *usb_in_v_chan;
 
 	struct power_supply *chg_psy;
+	struct power_supply *tcpm;
+	struct mutex input_lock;
+	bool inhibited;
+	bool ready;
 };
 
 struct smb_match_data {
@@ -285,6 +289,7 @@ static enum power_supply_property smb_properties[] = {
 	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_USB_TYPE,
+	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 };
 
 static int smb_get_prop_usb_online(struct smb_chip *chip, int *val)
@@ -455,6 +460,109 @@ static int smb_set_current_limit(struct smb_chip *chip, unsigned int val)
 			    val_raw);
 }
 
+/* TCPM reports the negotiated operating current in CURRENT_NOW. */
+static int smb_pd_limit(struct smb_chip *chip, int *usb_type)
+{
+	union power_supply_propval type, online, uv, ua;
+	int ret;
+
+	if (!chip->tcpm)
+		return 0;
+	ret = power_supply_get_property(chip->tcpm, POWER_SUPPLY_PROP_ONLINE, &online);
+	if (ret || !online.intval)
+		return ret;
+	ret = power_supply_get_property(chip->tcpm, POWER_SUPPLY_PROP_USB_TYPE, &type);
+	if (ret || type.intval == POWER_SUPPLY_USB_TYPE_C)
+		return ret;
+	ret = power_supply_get_property(chip->tcpm, POWER_SUPPLY_PROP_CURRENT_NOW, &ua);
+	if (ret)
+		return ret;
+	ret = power_supply_get_property(chip->tcpm, POWER_SUPPLY_PROP_VOLTAGE_NOW, &uv);
+	if (ret)
+		return ret;
+
+	if (usb_type)
+		*usb_type = online.intval == 2 ? POWER_SUPPLY_USB_TYPE_PD_PPS :
+						 POWER_SUPPLY_USB_TYPE_PD;
+	if (ua.intval < 100000 || uv.intval < 5000000)
+		return -EAGAIN;
+	return min(ua.intval, uv.intval > 5000000 ? 2000000 : 3000000);
+}
+
+/* Leave USBIN available to the system while the pump charges the battery. */
+static int smb_apply_input(struct smb_chip *chip, int fallback_ua)
+{
+	int limit = smb_pd_limit(chip, NULL);
+	int ret;
+
+	if (!chip->tcpm)
+		return fallback_ua ? smb_set_current_limit(chip, fallback_ua) : 0;
+
+	if (chip->inhibited || limit < 0)
+		limit = 100000;
+	ret = smb_set_current_limit(chip, limit ?: (fallback_ua ?: 100000));
+	if (ret)
+		return ret;
+
+	return regmap_update_bits(chip->regmap, chip->base + USBIN_LOAD_CFG,
+				  ICL_OVERRIDE_AFTER_APSD_BIT,
+				  limit ? ICL_OVERRIDE_AFTER_APSD_BIT : 0);
+}
+
+static int smb_charge_behaviour(struct smb_chip *chip, int mode)
+{
+	bool inhibit = mode == POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
+	unsigned int cmd, icl;
+	int ret;
+
+	if (!chip->tcpm || (!inhibit && mode != POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO))
+		return -EINVAL;
+
+	guard(mutex)(&chip->input_lock);
+	if (!chip->ready)
+		return -EAGAIN;
+	/* On partial failure keep the low limit until the caller retries AUTO. */
+	WRITE_ONCE(chip->inhibited, true);
+	ret = smb_apply_input(chip, 0);
+	if (ret)
+		return ret;
+	ret = regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
+				 CHARGING_ENABLE_CMD_BIT, inhibit ? 0 : CHARGING_ENABLE_CMD_BIT);
+	if (ret)
+		return ret;
+	ret = regmap_read(chip->regmap, chip->base + CHARGING_ENABLE_CMD, &cmd);
+	if (ret)
+		return ret;
+	if (!!(cmd & CHARGING_ENABLE_CMD_BIT) == inhibit)
+		return -EIO;
+	if (inhibit) {
+		ret = regmap_read(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG, &icl);
+		if (ret || icl != 100000 / SMB_CURRENT_STEP(chip))
+			return ret ?: -EIO;
+	}
+	WRITE_ONCE(chip->inhibited, inhibit);
+	mod_delayed_work(system_wq, &chip->status_change_work, 0);
+	power_supply_changed(chip->chg_psy);
+	return 0;
+}
+
+static void smb_external_power_changed(struct power_supply *psy)
+{
+	struct smb_chip *chip = power_supply_get_drvdata(psy);
+
+	guard(mutex)(&chip->input_lock);
+	if (chip->ready && !chip->inhibited)
+		mod_delayed_work(system_wq, &chip->status_change_work, 0);
+}
+
+static void smb_stop_updates(void *data)
+{
+	struct smb_chip *chip = data;
+
+	guard(mutex)(&chip->input_lock);
+	chip->ready = false;
+}
+
 static void smb_status_change_work(struct work_struct *work)
 {
 	unsigned int charger_type, current_ua;
@@ -463,6 +571,22 @@ static void smb_status_change_work(struct work_struct *work)
 	struct smb_chip *chip;
 
 	chip = container_of(work, struct smb_chip, status_change_work.work);
+	guard(mutex)(&chip->input_lock);
+	if (chip->tcpm && (chip->inhibited || smb_pd_limit(chip, NULL))) {
+		rc = smb_apply_input(chip, 0);
+		if (rc || smb_pd_limit(chip, NULL) < 0)
+			schedule_delayed_work(&chip->status_change_work, msecs_to_jiffies(500));
+		power_supply_changed(chip->chg_psy);
+		return;
+	}
+	if (chip->tcpm) {
+		rc = regmap_update_bits(chip->regmap, chip->base + USBIN_LOAD_CFG,
+					ICL_OVERRIDE_AFTER_APSD_BIT, 0);
+		if (rc) {
+			schedule_delayed_work(&chip->status_change_work, msecs_to_jiffies(500));
+			return;
+		}
+	}
 
 	smb_get_prop_usb_online(chip, &usb_online);
 	if (!usb_online)
@@ -514,7 +638,8 @@ static void smb_status_change_work(struct work_struct *work)
 		break;
 	}
 
-	smb_set_current_limit(chip, current_ua);
+	if (smb_apply_input(chip, current_ua))
+		schedule_delayed_work(&chip->status_change_work, msecs_to_jiffies(500));
 	power_supply_changed(chip->chg_psy);
 }
 
@@ -663,7 +788,14 @@ static int smb_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_HEALTH:
 		return smb_get_prop_health(chip, &val->intval);
 	case POWER_SUPPLY_PROP_USB_TYPE:
+		if (smb_pd_limit(chip, &val->intval) > 0)
+			return 0;
 		return smb_apsd_get_charger_type(chip, &val->intval);
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		val->intval = READ_ONCE(chip->inhibited) ?
+			POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE :
+			POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
+		return 0;
 	default:
 		dev_err(chip->dev, "invalid property: %d\n", psp);
 		return -EINVAL;
@@ -677,11 +809,21 @@ static int smb_set_property(struct power_supply *psy,
 	struct smb_chip *chip = power_supply_get_drvdata(psy);
 
 	switch (psp) {
-	case POWER_SUPPLY_PROP_STATUS:
+	case POWER_SUPPLY_PROP_STATUS: {
+		guard(mutex)(&chip->input_lock);
+		if (chip->inhibited)
+			return -EBUSY;
 		return regmap_update_bits(chip->regmap, chip->base + USBIN_CMD_IL,
 					  USBIN_SUSPEND_BIT, !val->intval);
-	case POWER_SUPPLY_PROP_CURRENT_MAX:
+	}
+	case POWER_SUPPLY_PROP_CURRENT_MAX: {
+		guard(mutex)(&chip->input_lock);
+		if (chip->inhibited || smb_pd_limit(chip, NULL))
+			return -EBUSY;
 		return smb_set_current_limit(chip, val->intval);
+	}
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		return smb_charge_behaviour(chip, val->intval);
 	default:
 		dev_err(chip->dev, "No setter for property: %d\n", psp);
 		return -EINVAL;
@@ -1013,6 +1155,11 @@ static int smb_init_hw(struct smb_chip *chip, const struct smb_init_register *in
 	int rc, i;
 
 	for (i = 0; i < len; i++) {
+		/* TCPM owns the DRP state, VCONN and the VBUS regulator. */
+		if (chip->tcpm && (init_seq[i].addr == SMB5_TYPE_C_MODE_CFG ||
+				   init_seq[i].addr == SMB5_TYPEC_TYPE_C_VCONN_CONTROL ||
+				   init_seq[i].addr == CMD_OTG))
+			continue;
 		dev_dbg(chip->dev, "%d: Writing 0x%02x to 0x%02x\n", i,
 			init_seq[i].val, init_seq[i].addr);
 		rc = regmap_update_bits(chip->regmap,
@@ -1088,6 +1235,14 @@ static int smb_probe(struct platform_device *pdev)
 	match_data = (const struct smb_match_data *)device_get_match_data(chip->dev);
 
 	chip->gen = match_data->gen;
+	mutex_init(&chip->input_lock);
+	if (chip->gen == SMB5 && of_machine_is_compatible("xiaomi,nabu") &&
+	    device_property_present(chip->dev, "power-supplies")) {
+		chip->tcpm = devm_power_supply_get_by_reference(chip->dev, "power-supplies");
+		if (IS_ERR_OR_NULL(chip->tcpm))
+			return dev_err_probe(chip->dev, PTR_ERR_OR_ZERO(chip->tcpm) ?:
+					     -EPROBE_DEFER, "waiting for TCPM\n");
+	}
 
 	dev_info(chip->dev, "Generation %s\n", chip->gen == SMB2 ? "SMB2" : "SMB5");
 
@@ -1102,6 +1257,15 @@ static int smb_probe(struct platform_device *pdev)
 	if (!desc)
 		return -ENOMEM;
 	memcpy(desc, &smb_psy_desc, sizeof(smb_psy_desc));
+	if (chip->tcpm) {
+		desc->external_power_changed = smb_external_power_changed;
+		desc->usb_types |= BIT(POWER_SUPPLY_USB_TYPE_PD) |
+				   BIT(POWER_SUPPLY_USB_TYPE_PD_PPS);
+		desc->charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
+			BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE);
+	} else {
+		desc->num_properties--;
+	}
 	desc->name =
 		devm_kasprintf(chip->dev, GFP_KERNEL, "%s-charger",
 			       match_data->name);
@@ -1190,6 +1354,12 @@ static int smb_probe(struct platform_device *pdev)
 	if (rc < 0)
 		return dev_err_probe(chip->dev, rc,
 				     "Couldn't write fast AICL rerun time");
+
+	rc = devm_add_action_or_reset(chip->dev, smb_stop_updates, chip);
+	if (rc)
+		return rc;
+	scoped_guard(mutex, &chip->input_lock)
+		chip->ready = true;
 
 	/* Initialise charger state */
 	schedule_delayed_work(&chip->status_change_work, 0);

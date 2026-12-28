@@ -10,6 +10,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
@@ -321,6 +322,13 @@ static int qcom_pmic_typec_port_vbus_toggle(struct pmic_typec_port *pmic_typec_p
 	if (ret)
 		dev_warn(pmic_typec_port->dev, "vbus vsafe%dv fail\n", on ? 5 : 0);
 
+	if (on && ret) {
+		/* Keep the regulator reference balanced on a failed ramp. */
+		if (regulator_disable(pmic_typec_port->vdd_vbus))
+			pmic_typec_port->vbus_enabled = true;
+		return ret;
+	}
+
 	return 0;
 }
 
@@ -379,6 +387,51 @@ static int qcom_pmic_typec_port_get_vbus(struct tcpc_dev *tcpc)
 	return ret;
 }
 
+/*
+ * On Nabu, the 2:1 pump and the OTG boost share VBUS. TCPM's attach
+ * decision may precede an asynchronous PPS shutdown. Check the pump
+ * at enable time, then sample CC and vSafe0V again before sourcing.
+ * Look up the supply here since the pump itself consumes the TCPM psy.
+ */
+static int qcom_pmic_typec_source_ready(struct pmic_typec_port *port)
+{
+	struct power_supply *pump;
+	union power_supply_propval val;
+	unsigned int misc, src, sm;
+	int ret;
+
+	if (!device_property_present(port->dev, "xiaomi,charge-pump"))
+		return 0;
+
+	pump = power_supply_get_by_reference(dev_fwnode(port->dev), "xiaomi,charge-pump");
+	if (IS_ERR_OR_NULL(pump))
+		return pump ? PTR_ERR(pump) : -EAGAIN;
+
+	ret = power_supply_get_property(pump, POWER_SUPPLY_PROP_ONLINE, &val);
+	power_supply_put(pump);
+	if (ret || val.intval)
+		return ret ?: -EBUSY;
+
+	ret = regmap_read(port->regmap, port->base + TYPEC_SRC_STATUS_REG, &src);
+	if (ret)
+		return ret;
+	ret = regmap_read(port->regmap, port->base + TYPEC_MISC_STATUS_REG, &misc);
+	if (ret)
+		return ret;
+	ret = regmap_read(port->regmap, port->base + TYPEC_SM_STATUS_REG, &sm);
+	if (ret)
+		return ret;
+
+	src &= DETECTED_SRC_TYPE_MASK;
+	if ((src != SRC_RD_OPEN && src != SRC_RD_RA_VCONN) ||
+	    !(misc & CC_ATTACHED) || !(misc & SNK_SRC_MODE) ||
+	    (misc & (TYPEC_VBUS_DETECT | TYPEC_VBUS_ERROR_STATUS |
+		     TYPEC_WATER_DETECTION_STATUS)) || !(sm & TYPEC_SM_VBUS_VSAFE0V))
+		return -EBUSY;
+
+	return 0;
+}
+
 static int qcom_pmic_typec_port_set_vbus(struct tcpc_dev *tcpc, bool on, bool sink)
 {
 	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
@@ -408,9 +461,17 @@ static int qcom_pmic_typec_port_set_vbus(struct tcpc_dev *tcpc, bool on, bool si
 	if (pmic_typec_port->vbus_enabled)
 		goto done;
 
-	ret = qcom_pmic_typec_port_vbus_toggle(pmic_typec_port, true);
-	if (ret)
+	ret = qcom_pmic_typec_source_ready(pmic_typec_port);
+	if (ret) {
+		dev_warn_ratelimited(tcpm->dev, "OTG source interlock: %d\n", ret);
 		goto done;
+	}
+
+	ret = qcom_pmic_typec_port_vbus_toggle(pmic_typec_port, true);
+	if (ret) {
+		qcom_pmic_typec_port_vbus_disable(pmic_typec_port, &changed);
+		goto done;
+	}
 
 	pmic_typec_port->vbus_enabled = true;
 	if (tcpm->tcpm_port)

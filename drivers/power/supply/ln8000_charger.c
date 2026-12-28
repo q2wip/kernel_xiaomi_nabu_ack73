@@ -293,9 +293,25 @@ struct ln8000_info {
     struct power_supply *typec_psy;
 
     struct notifier_block nb;
-    struct delayed_work status_changed_work;
-    struct delayed_work charge_work;
-    int status;
+	struct power_supply *fg;
+	struct power_supply *buck;
+	struct delayed_work charge_work;
+	struct delayed_work guard_work;
+	atomic_t detached;
+	bool session;
+	bool aborting;
+	bool blocked;
+	bool thermal_hold;
+	bool stopping;
+	int request_uv;
+	int min_uv;
+	int pump_ua;
+	int fcc_ua;
+	int adjustments;
+	unsigned long settle;
+	unsigned long refresh;
+	unsigned long deadline;
+	unsigned long taper;
 
     struct mutex data_lock;
     struct mutex i2c_lock;
@@ -331,17 +347,6 @@ struct ln8000_info {
     int vin_ovp_alarm_th;       /* vin ovp alarm threshold */
     int iin_ocp_alarm_th;       /* iin ocp alarm threshold */
 
-    /* ADC readings */
-    int	tbat_uV;                /* BAT temperature (NTC, uV) */
-    int	tbus_uV;                /* BUS temperature (NTC, uV) */
-    int	tdie_dC;                /* die temperature (deci-Celsius) */
-    int	vbat_uV;                /* battery voltage (uV) */
-    int	vbus_uV;                /* input voltage (uV) */
-    int	iin_uA;                 /* input current (uV) */
-
-    /* VAC_OV control for QC3 */
-    struct delayed_work vac_ov_work;
-    bool vac_ov_work_on;
 };
 
 
@@ -489,8 +494,6 @@ static int ln8000_set_vbat_float(struct ln8000_info *info, unsigned int cfg)
 static int ln8000_set_iin_limit(struct ln8000_info *info, unsigned int cfg)
 {
     u8 val = cfg / LN8000_IIN_CFG_LSB;
-
-    ln_info("iin_limit=%dmV(iin_ctrl=0x%x)\n", cfg / 1000, val);
 
     return ln8000_update_reg(info, LN8000_REG_IIN_CTRL, 0x7F, val);
 }
@@ -701,13 +704,6 @@ static int ln8000_get_iin_limit(struct ln8000_info *info)
     return iin;
 }
 
-/* enable/disable STANDBY */
-static inline void ln8000_sw_standby(struct ln8000_info *info, bool standby)
-{
-    u8 val = (standby) ? BIT(LN8000_BIT_STANDBY_EN) : 0x00;
-    ln8000_update_reg(info, LN8000_REG_SYS_CTRL, BIT(LN8000_BIT_STANDBY_EN), val);
-}
-
 /* Convert Raw ADC Code */
 static void ln8000_convert_adc_code(struct ln8000_info *info, unsigned int ch, u8 *sts, int *result)
 {
@@ -761,30 +757,6 @@ static void ln8000_convert_adc_code(struct ln8000_info *info, unsigned int ch, u
     return;
 }
 
-static void ln8000_print_regmap(struct ln8000_info *info)
-{
-    const u8 print_reg_num = (LN8000_REG_CHARGE_CTRL - LN8000_REG_INT1_MSK) + 1;
-    u32 regs[64] = {0x0, };
-    char temp_buf[128] = {0,};
-    int i, ret;
-
-    for (i = 0; i < print_reg_num; ++i) {
-        ret = ln8000_read_reg(info, LN8000_REG_INT1_MSK + i, &regs[i]);
-        if (IS_ERR_VALUE((unsigned long)ret)) {
-            ln_err("fail to read reg for print_regmap[%d]\n", i);
-            regs[i] = 0xFF;
-        }
-        sprintf(temp_buf + strlen(temp_buf), "0x%02X[0x%02X],", LN8000_REG_INT1_MSK + i, regs[i]);
-        if (((i+1) % 10 == 0) || ((i+1) == print_reg_num)) {
-            ln_info("%s\n", temp_buf);
-            memset(temp_buf, 0x0, sizeof(temp_buf));
-        }
-    }
-}
-
-/**
- * LN8000 device driver control routines 
- */
 static int ln8000_check_status(struct ln8000_info *info)
 {
     u8 val[4];
@@ -829,55 +801,6 @@ static int ln8000_check_status(struct ln8000_info *info)
     return 0;
 }
 
-static void ln8000_irq_sleep(struct ln8000_info *info, int suspend)
-{
-    if (info->client->irq <= 0)
-       return;
-
-    if (suspend) {
-       ln_info("disable/suspend IRQ\n");
-       disable_irq(info->client->irq);
-    } else {
-       ln_info("enable/resume IRQ\n");
-       enable_irq(info->client->irq);
-    }
-}
-
-static void ln8000_update_opmode(struct ln8000_info *info)
-{
-    unsigned int op_mode;
-    u32 val = 0;
-
-    /* check mode status */
-    if (ln8000_read_reg(info, LN8000_REG_SYS_STS, &val) < 0)
-        return;
-
-    if (val & LN8000_MASK_SHUTDOWN_STS) {
-        op_mode = LN8000_OPMODE_STANDBY;
-    } else if (val & LN8000_MASK_STANDBY_STS) {
-        op_mode = LN8000_OPMODE_STANDBY;
-    } else if (val & LN8000_MASK_SWITCHING_ENABLED) {
-        op_mode = LN8000_OPMODE_SWITCHING;
-    } else if (val & LN8000_MASK_BYPASS_ENABLED) {
-        op_mode = LN8000_OPMODE_BYPASS;
-    } else {
-        op_mode = LN8000_OPMODE_UNKNOWN;
-    }
-
-    if (op_mode != info->op_mode) {
-        /* IC already has been entered standby_mode, need to trigger standbt_en bit */
-        if (op_mode == LN8000_OPMODE_STANDBY) {
-            ln8000_update_reg(info, LN8000_REG_SYS_CTRL, 1 << LN8000_BIT_STANDBY_EN, 1 << LN8000_BIT_STANDBY_EN);
-            ln_info("forced trigger standby_en\n");
-		info->chg_en = 0;
-        }
-        ln_info("op_mode has been changed [%d]->[%d] (sys_st=0x%x)\n", info->op_mode, op_mode, val);
-        info->op_mode = op_mode;
-    }
-
-    return;
-}
-
 static int ln8000_change_opmode(struct ln8000_info *info, unsigned int target_mode)
 {
     int ret = 0;
@@ -907,95 +830,109 @@ static int ln8000_change_opmode(struct ln8000_info *info, unsigned int target_mo
     return 0;
 }
 
-/*
- * Stop direct charging immediately when reverse current / VBUS loss is seen.
- * Leaving the 2:1 switching stage enabled while VBUS is gone makes LN8000
- * boost VBAT back onto VBUS (~2 * VBAT), which keeps TCPM/SMB5 falsely
- * attached even after the cable is removed.
- */
-static void ln8000_force_standby(struct ln8000_info *info, const char *reason)
-{
-    int ret;
-
-    if (!READ_ONCE(info->chg_en))
-        return;
-
-    ln_info("force standby (%s), sts=0x%x iin=%duA vin=%duV vbat=%duV\n",
-            reason, info->pwr_status, info->iin_uA, info->vbus_uV,
-            info->vbat_uV);
-
-    /*
-     * Only stop polling after the hardware actually acknowledged standby.
-     * If I2C fails, keep chg_en set and retry quickly so a switching stage
-     * can never be abandoned while it may still be back-feeding VBUS.
-     */
-    ret = ln8000_change_opmode(info, LN8000_OPMODE_STANDBY);
-    if (ret) {
-        ln_err("force standby (%s) failed: %d, retrying\n", reason, ret);
-        if (!READ_ONCE(info->suspended))
-            schedule_delayed_work(&info->charge_work,
-                                  msecs_to_jiffies(100));
-        return;
-    }
-
-    WRITE_ONCE(info->chg_en, false);
-    WRITE_ONCE(info->low_iin_cnt, 0);
-    ln8000_enable_rcp(info, false);
-
-    if (info->psy_chg)
-        power_supply_changed(info->psy_chg);
-}
+/* Nabu 4.14 pd_policy_manager limits, in power_supply units. */
+#define NABU_FV_UV		4400000
+#define NABU_PPS_STEP_UV	20000
+#define NABU_PPS_MAX_UV		10000000
+#define NABU_BUCK_UA		100000
+#define NABU_PPS_ONLINE		2
+#define NABU_FIXED_ONLINE	1
 
 static int ln8000_init_device(struct ln8000_info *info)
 {
-    unsigned int vbat_float;
+	int ret;
 
-    /* config default charging paramter by dt */
-    vbat_float = info->pdata->bat_ovp_th * 100 / 102;   /* ovp thershold = v_float x 1.02 */
-    vbat_float = (vbat_float /1000) * 1000;
-    ln_info("bat_ovp_th=%d, vbat_float=%d\n", info->pdata->bat_ovp_th, vbat_float);
-    ln8000_set_vbat_float(info, vbat_float);
-    info->vbat_ovp_alarm_th = info->pdata->bat_ovp_alarm_th;
-    ln8000_set_vac_ovp(info, info->pdata->bus_ovp_th);
-    info->vin_ovp_alarm_th = info->pdata->bus_ovp_alarm_th;
-    ln8000_set_iin_limit(info, info->pdata->bus_ocp_th - 700000);
-    info->iin_ocp_alarm_th = info->pdata->bus_ocp_alarm_th;
-    ln8000_set_ntc_alarm(info, info->pdata->ntc_alarm_cfg);
+	ret = ln8000_set_vbat_float(info, NABU_FV_UV);
+	if (ret)
+		return ret;
+	info->vbat_ovp_alarm_th = info->pdata->bat_ovp_alarm_th;
+	ret = ln8000_set_vac_ovp(info, info->pdata->bus_ovp_th);
+	if (ret)
+		return ret;
+	info->vin_ovp_alarm_th = info->pdata->bus_ovp_alarm_th;
+	ret = ln8000_set_iin_limit(info, 1000000);
+	if (ret)
+		return ret;
+	info->iin_ocp_alarm_th = info->pdata->bus_ocp_alarm_th;
+	ret = ln8000_set_ntc_alarm(info, info->pdata->ntc_alarm_cfg);
+	if (ret)
+		return ret;
 
-    ln8000_update_reg(info, LN8000_REG_REGULATION_CTRL, 0x3 << 2, LN8000_NTC_SHUTDOWN_CFG);
-    ln8000_enable_auto_recovery(info, 0);
+	ret = ln8000_update_reg(info, LN8000_REG_REGULATION_CTRL, 0x3 << 2,
+				LN8000_NTC_SHUTDOWN_CFG);
+	if (ret)
+		return ret;
+	ret = ln8000_enable_auto_recovery(info, 0);
+	if (ret)
+		return ret;
 
-    /* config charging protection */
-    ln8000_enable_vbat_ovp(info, !info->pdata->vbat_ovp_disable);
-    ln8000_enable_vbat_regulation(info, !info->pdata->vbat_reg_disable);
-    ln8000_enable_vbat_loop_int(info, !info->pdata->vbat_reg_disable);
-    ln8000_enable_iin_ocp(info, !info->pdata->iin_ocp_disable);
-    ln8000_enable_iin_regulation(info, !info->pdata->iin_reg_disable);
-    ln8000_enable_iin_loop_int(info, !info->pdata->iin_reg_disable);
-    ln8000_enable_tdie_regulation(info, !info->pdata->tdie_reg_disable);
-    ln8000_enable_tdie_prot(info, !info->pdata->tdie_prot_disable);
-    ln8000_enable_rcp(info, 0);
-    ln8000_change_opmode(info, LN8000_OPMODE_STANDBY);
-    ln8000_enable_vac_ov(info, 1);
+	/* config charging protection */
+	ret = ln8000_enable_vbat_ovp(info, !info->pdata->vbat_ovp_disable);
+	if (ret)
+		return ret;
+	ret = ln8000_enable_vbat_regulation(info, !info->pdata->vbat_reg_disable);
+	if (ret)
+		return ret;
+	ret = ln8000_enable_vbat_loop_int(info, !info->pdata->vbat_reg_disable);
+	if (ret)
+		return ret;
+	ret = ln8000_enable_iin_ocp(info, !info->pdata->iin_ocp_disable);
+	if (ret)
+		return ret;
+	ret = ln8000_enable_iin_regulation(info, !info->pdata->iin_reg_disable);
+	if (ret)
+		return ret;
+	ret = ln8000_enable_iin_loop_int(info, !info->pdata->iin_reg_disable);
+	if (ret)
+		return ret;
+	ret = ln8000_enable_tdie_regulation(info, !info->pdata->tdie_reg_disable);
+	if (ret)
+		return ret;
+	ret = ln8000_enable_tdie_prot(info, !info->pdata->tdie_prot_disable);
+	if (ret)
+		return ret;
+	ret = ln8000_enable_rcp(info, 0);
+	if (ret)
+		return ret;
+	ret = ln8000_change_opmode(info, LN8000_OPMODE_STANDBY);
+	if (ret)
+		return ret;
+	ret = ln8000_enable_vac_ov(info, 1);
+	if (ret)
+		return ret;
 
-    /* wdt : disable, adc : shutdown mode */
-    ln8000_enable_wdt(info, false);
-    ln8000_set_adc_mode(info, ADC_SHUTDOWN_MODE);//disable before updating
-    ln8000_set_adc_hib_delay(info, ADC_HIBERNATE_4S);
-    ln8000_set_adc_ch(info, LN8000_ADC_CH_ALL, true);
-    ln8000_enable_tbus_monitor(info, !info->pdata->tbus_mon_disable);//+enables ADC ch
-    ln8000_enable_tbat_monitor(info, !info->pdata->tbat_mon_disable);//+enables ADC ch
-    ln8000_set_adc_mode(info, ADC_AUTO_HIB_MODE);
+	/* wdt : disable, adc : shutdown mode */
+	ret = ln8000_enable_wdt(info, false);
+	if (ret)
+		return ret;
+	ret = ln8000_set_adc_mode(info, ADC_SHUTDOWN_MODE);
+	if (ret)
+		return ret;
+	ret = ln8000_set_adc_hib_delay(info, ADC_HIBERNATE_4S);
+	if (ret)
+		return ret;
+	ret = ln8000_set_adc_ch(info, LN8000_ADC_CH_ALL, true);
+	if (ret)
+		return ret;
+	ret = ln8000_enable_tbus_monitor(info, !info->pdata->tbus_mon_disable);
+	if (ret)
+		return ret;
+	ret = ln8000_enable_tbat_monitor(info, !info->pdata->tbat_mon_disable);
+	if (ret)
+		return ret;
+	ret = ln8000_set_adc_mode(info, ADC_AUTO_HIB_MODE);
+	if (ret)
+		return ret;
 
-    /* mark sw initialized (used CHARGE_CTRL bit:7) */
-    ln8000_update_reg(info, LN8000_REG_CHARGE_CTRL, 0x1 << 7, 0x1 << 7);
-    ln8000_write_reg(info, LN8000_REG_THRESHOLD_CTRL, 0x0E);
+	/* mark sw initialized (used CHARGE_CTRL bit:7) */
+	ret = ln8000_update_reg(info, LN8000_REG_CHARGE_CTRL, 0x1 << 7, 0x1 << 7);
+	if (ret)
+		return ret;
+	ret = ln8000_write_reg(info, LN8000_REG_THRESHOLD_CTRL, 0x0E);
+	if (ret)
+		return ret;
 
-    ln8000_print_regmap(info);
-
-    ln_info(" done.\n");
-
-    return 0;
+	return 0;
 }
 
 /**
@@ -1046,7 +983,8 @@ static int ln8000_get_adc_data(struct ln8000_info *info, unsigned int ch, int *r
     }
 
     /* resume adc update */
-    ln8000_update_reg(info, LN8000_REG_TIMER_CTRL, 0x1 << 1, 0x0 << 1);
+	if (ln8000_update_reg(info, LN8000_REG_TIMER_CTRL, BIT(1), 0))
+		return -EIO;
 
     if (IS_ERR_VALUE((unsigned long)ret) == false) {
         ln8000_convert_adc_code(info, ch, sts, result);
@@ -1055,348 +993,442 @@ static int ln8000_get_adc_data(struct ln8000_info *info, unsigned int ch, int *r
     return ret;
 }
 
-static void psy_chg_get_ti_alarm_status(struct work_struct *work)
+static int ln8000_get(struct power_supply *psy, enum power_supply_property prop)
 {
-    struct ln8000_info *info = container_of(work, struct ln8000_info, charge_work.work);
-    int ret, v_offset;
-    bool bus_ovp, bus_ocp, bat_ovp;
-    u8 val[4];
+	union power_supply_propval val;
+	int ret = power_supply_get_property(psy, prop, &val);
 
-    if (READ_ONCE(info->suspended))
-        return;
-
-    ret = ln8000_check_status(info);
-    if (!ret)
-        ret = ln8000_get_adc_data(info, LN8000_ADC_CH_VIN, &info->vbus_uV);
-    if (!ret)
-        ret = ln8000_get_adc_data(info, LN8000_ADC_CH_IIN, &info->iin_uA);
-    if (!ret)
-        ret = ln8000_get_adc_data(info, LN8000_ADC_CH_VBAT, &info->vbat_uV);
-    if (ret) {
-        if (READ_ONCE(info->chg_en))
-            ln8000_force_standby(info, "FG status/ADC read failure");
-        return;
-    }
-
-    bus_ovp = (info->vbus_uV > info->vin_ovp_alarm_th) ? 1 : 0;
-    bus_ocp = (info->iin_uA > info->iin_ocp_alarm_th) ? 1 : 0;
-    bat_ovp = (info->vbat_uV > info->vbat_ovp_alarm_th) ? 1 : 0;
-
-    if (READ_ONCE(info->chg_en)) {
-        /* Direct unplug / reverse-current status from LN8000. */
-        if (info->vac_unplug) {
-            ln8000_force_standby(info, "VBUS unplug status");
-            return;
-        }
-        if (info->iin_rc) {
-            ln8000_force_standby(info, "reverse input current status");
-            return;
-        }
-
-        /*
-         * Hardware left SWITCHING on its own (e.g. fault/standby). Resync
-         * the cached mode and stop the polling loop if charging is gone.
-         */
-        if (!(info->pwr_status & LN8000_MASK_SWITCHING_ENABLED) ||
-            (info->pwr_status &
-             (LN8000_MASK_STANDBY_STS | LN8000_MASK_SHUTDOWN_STS))) {
-            ln_info("left switching mode unexpectedly (sts=0x%x)\n",
-                    info->pwr_status);
-            ln8000_update_opmode(info);
-            if (!READ_ONCE(info->chg_en))
-                return;
-            ln8000_force_standby(info, "not switching");
-            return;
-        }
-
-        /*
-         * Use signed math: after unplug VBUS falls below 2 * VBAT, giving a
-         * negative offset. The old unsigned comparison wrapped to a huge
-         * positive value and skipped the standby fallback.
-         */
-        v_offset = (int)info->vbus_uV - (int)(info->vbat_uV * 2);
-        if (v_offset < -50000) {
-            ln8000_force_standby(info, "VBUS below 2xVBAT");
-            return;
-        }
-
-        /*
-         * Backstop for a missing reverse-current flag: in switching mode
-         * VBUS must be near 9 V. Two consecutive samples with collapsed
-         * VBUS and almost no input current mean no forward delivery.
-         */
-        if (info->vbus_uV < 8000000 && info->iin_uA < 100000) {
-            if (++info->low_iin_cnt >= 2) {
-                ln8000_force_standby(info, "low input/no delivery");
-                return;
-            }
-        } else {
-            info->low_iin_cnt = 0;
-        }
-
-        /*
-         * RCP is armed right after SWITCHING is confirmed; keep a fallback
-         * arm here in case the initial register write failed.
-         */
-        if (!info->rcp_en) {
-            if (!ln8000_enable_rcp(info, true))
-                ln_info("re-armed rcp\n");
-        }
-    } else {
-        v_offset = (int)info->vbus_uV - (int)(info->vbat_uV * 2);
-    }
-
-    ln8000_bulk_read_reg(info, LN8000_REG_SYS_STS, val, 4);
-    dev_dbg(&info->client->dev, "adc_vin=%d(th=%d), adc_iin=%d(th=%d), adc_vbat=%d(th=%d), v_offset=%d\n",
-            info->vbus_uV / 1000, info->vin_ovp_alarm_th / 1000, 
-            info->iin_uA / 1000, info->iin_ocp_alarm_th / 1000, 
-            info->vbat_uV / 1000, info->vbat_ovp_alarm_th / 1000,
-            v_offset / 1000);
-    dev_dbg(&info->client->dev, "st:0x%x:0x%x:0x%x:0x%x\n", val[0], val[1], val[2], val[3]);
-
-    if (info->chg_en && !READ_ONCE(info->suspended))
-        schedule_delayed_work(&info->charge_work, msecs_to_jiffies(1000));
-
-    return;
+	return ret ?: val.intval;
 }
 
-static bool ln8000_is_delivering(struct ln8000_info *info)
+static int ln8000_set(struct power_supply *psy, enum power_supply_property prop, int value)
 {
-    return info->chg_en &&
-           (info->pwr_status & LN8000_MASK_SWITCHING_ENABLED) &&
-           !(info->pwr_status &
-             (LN8000_MASK_STANDBY_STS | LN8000_MASK_SHUTDOWN_STS));
+	union power_supply_propval val = { .intval = value };
+
+	return power_supply_set_property(psy, prop, &val);
+}
+
+static bool ln8000_idle(unsigned int status)
+{
+	return (status & (LN8000_MASK_SHUTDOWN_STS | LN8000_MASK_STANDBY_STS)) &&
+	       !(status & (LN8000_MASK_SWITCHING_ENABLED | LN8000_MASK_BYPASS_ENABLED));
+}
+
+static bool ln8000_fault(struct ln8000_info *info)
+{
+	return !info->volt_qual || info->iin_rc || info->vac_unplug || info->iin_oc ||
+	       info->wdt_fault || info->tdie_fault || info->tdie_alarm ||
+	       info->tbus_tbat_fault || info->tbus_tbat_alarm;
+}
+
+/* irq_lock protects hardware transitions. Never wait on TCPM with it held. */
+static int ln8000_stop(struct ln8000_info *info)
+{
+	unsigned int sts;
+	int ret;
+
+	lockdep_assert_held(&info->irq_lock);
+	if (!info->chg_en)
+		return 0;
+
+	ret = ln8000_change_opmode(info, LN8000_OPMODE_STANDBY);
+	if (!ret)
+		ret = ln8000_read_reg(info, LN8000_REG_SYS_STS, &sts);
+	if (ret || !ln8000_idle(sts)) {
+		dev_err_ratelimited(info->dev, "standby unconfirmed, retrying\n");
+		return ret ?: -EBUSY;
+	}
+	info->chg_en = false;
+	info->low_iin_cnt = 0;
+	power_supply_changed(info->psy_chg);
+	return 0;
+}
+
+/* Independent of the policy worker, which may be waiting for a PD reply. */
+static void ln8000_guard_work(struct work_struct *work)
+{
+	struct ln8000_info *info = container_of(work, struct ln8000_info, guard_work.work);
+	int vin, iin, vbat;
+	unsigned int ctrl;
+
+	guard(mutex)(&info->irq_lock);
+	if (!info->chg_en)
+		return;
+
+	if (info->aborting || time_after(jiffies, info->deadline) ||
+	    ln8000_read_reg(info, LN8000_REG_SYS_CTRL, &ctrl) ||
+	    !(ctrl & BIT(LN8000_BIT_REV_IIN_DET)) ||
+	    ln8000_get(info->typec_psy, POWER_SUPPLY_PROP_ONLINE) != NABU_PPS_ONLINE ||
+	    ln8000_check_status(info) || ln8000_fault(info) ||
+	    info->pwr_status != LN8000_MASK_SWITCHING_ENABLED ||
+	    ln8000_get_adc_data(info, LN8000_ADC_CH_VIN, &vin) ||
+	    ln8000_get_adc_data(info, LN8000_ADC_CH_VBAT, &vbat) ||
+	    ln8000_get_adc_data(info, LN8000_ADC_CH_IIN, &iin) ||
+	    vin < 2 * vbat - 50000 || vin > info->vin_ovp_alarm_th ||
+	    vbat > NABU_FV_UV || iin > info->iin_ocp_alarm_th ||
+	    (iin < 100000 && ++info->low_iin_cnt >= 2)) {
+		WRITE_ONCE(info->aborting, true);
+		WRITE_ONCE(info->blocked, true);
+		ln8000_stop(info);
+		mod_delayed_work(system_wq, &info->charge_work, 0);
+	} else if (iin >= 100000) {
+		info->low_iin_cnt = 0;
+	}
+	if (info->chg_en)
+		schedule_delayed_work(&info->guard_work, msecs_to_jiffies(100));
+}
+
+static int ln8000_apdo_limit(int max_uv, int max_ua)
+{
+	if (max_uv < NABU_PPS_MAX_UV || max_uv > 11000000 || max_ua < 2000000)
+		return -EINVAL;
+	return max_ua == 2000000 ? 1500000 : min(max_ua, 3000000);
+}
+
+static int ln8000_battery_limit(struct power_supply *fg)
+{
+	unsigned int i;
+
+	/* No digest bypass. Current gen4 FG lacks dual-pack authentication. */
+	for (i = 0; i < fg->desc->num_properties; i++)
+		if (fg->desc->properties[i] == POWER_SUPPLY_PROP_AUTHENTIC &&
+		    ln8000_get(fg, POWER_SUPPLY_PROP_AUTHENTIC) == 1)
+			return 4800000; /* unverified PD adapter */
+	return 2000000;
+}
+
+static bool ln8000_battery_ok(struct ln8000_info *info, int vbat, bool entry)
+{
+	struct power_supply *fg = info->fg;
+	int temp = ln8000_get(fg, POWER_SUPPLY_PROP_TEMP);
+	int soc = ln8000_get(fg, POWER_SUPPLY_PROP_CAPACITY);
+
+	if (temp < 100 || temp >= 450)
+		info->thermal_hold = true;
+	else if (temp >= 120 && temp < 430)
+		info->thermal_hold = false;
+	return !info->thermal_hold && soc >= 0 && soc < 95 &&
+	       vbat >= 3500000 && vbat < NABU_FV_UV - (entry ? 50000 : 0) &&
+	       ln8000_get(fg, POWER_SUPPLY_PROP_PRESENT) == 1 &&
+	       ln8000_get(fg, POWER_SUPPLY_PROP_HEALTH) == POWER_SUPPLY_HEALTH_GOOD &&
+	       ln8000_get(info->buck, POWER_SUPPLY_PROP_ONLINE) == 1;
+}
+
+static int ln8000_pps_voltage(struct ln8000_info *info, int uv)
+{
+	int ret;
+
+	if (uv < info->min_uv || uv > NABU_PPS_MAX_UV || uv % NABU_PPS_STEP_UV)
+		return -ERANGE;
+	ret = ln8000_set(info->typec_psy, POWER_SUPPLY_PROP_VOLTAGE_NOW, uv);
+	if (ret)
+		return ret;
+	info->request_uv = uv;
+	info->refresh = jiffies + msecs_to_jiffies(5000);
+	return 0;
+}
+
+static int ln8000_pps_prepare(struct ln8000_info *info, int vbat)
+{
+	struct power_supply *tcpm = info->typec_psy;
+	int ret, limit;
+
+	ret = ln8000_set(info->buck, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+			 POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE);
+	if (ret)
+		return ret;
+	ret = ln8000_set(tcpm, POWER_SUPPLY_PROP_ONLINE, NABU_PPS_ONLINE);
+	if (ret)
+		return ret;
+	if (ln8000_get(tcpm, POWER_SUPPLY_PROP_ONLINE) != NABU_PPS_ONLINE)
+		return -ENOTCONN;
+
+	info->min_uv = ln8000_get(tcpm, POWER_SUPPLY_PROP_VOLTAGE_MIN);
+	limit = ln8000_apdo_limit(ln8000_get(tcpm, POWER_SUPPLY_PROP_VOLTAGE_MAX),
+				  ln8000_get(tcpm, POWER_SUPPLY_PROP_CURRENT_MAX));
+	if (limit < 0 || info->min_uv <= 0)
+		return -EINVAL;
+	info->min_uv = max(info->min_uv, 5000000);
+	info->fcc_ua = ln8000_battery_limit(info->fg);
+	info->pump_ua = min(limit - NABU_BUCK_UA, info->fcc_ua / 2);
+	ret = ln8000_set(tcpm, POWER_SUPPLY_PROP_CURRENT_NOW, info->pump_ua + NABU_BUCK_UA);
+	if (ret)
+		return ret;
+	info->adjustments = 0;
+	info->taper = 0;
+	return ln8000_pps_voltage(info, rounddown(2 * vbat + 400000, NABU_PPS_STEP_UV));
+}
+
+static int ln8000_start(struct ln8000_info *info)
+{
+	int ret;
+
+	lockdep_assert_held(&info->irq_lock);
+	ret = ln8000_set_iin_limit(info, info->pump_ua);
+	if (ret || atomic_read(&info->detached) ||
+	    ln8000_get_iin_limit(info) != info->pump_ua ||
+	    ln8000_get_vbat_float(info) != NABU_FV_UV ||
+	    ln8000_enable_rcp(info, false) ||
+	    ln8000_get(info->typec_psy, POWER_SUPPLY_PROP_ONLINE) != NABU_PPS_ONLINE)
+		return -EIO;
+
+	/* A failed write may still have reached the converter. */
+	info->chg_en = true;
+	ret = ln8000_change_opmode(info, LN8000_OPMODE_SWITCHING);
+	if (!ret) {
+		usleep_range(10000, 11000);
+		ret = ln8000_enable_rcp(info, true);
+	}
+	if (ret || atomic_read(&info->detached) ||
+	    ln8000_get(info->typec_psy, POWER_SUPPLY_PROP_ONLINE) != NABU_PPS_ONLINE ||
+	    ln8000_check_status(info) || ln8000_fault(info) ||
+	    info->pwr_status != LN8000_MASK_SWITCHING_ENABLED) {
+		ln8000_stop(info);
+		return -EIO;
+	}
+	info->deadline = jiffies + msecs_to_jiffies(1500);
+	mod_delayed_work(system_wq, &info->guard_work, msecs_to_jiffies(100));
+	power_supply_changed(info->psy_chg);
+	dev_info(info->dev, "PPS direct charging at %d uV, pump limit %d uA\n",
+		 info->request_uv, info->pump_ua);
+	return 0;
+}
+
+static int ln8000_step(struct ln8000_info *info, int vbat, int ibat, int iin)
+{
+	if (vbat >= NABU_FV_UV - 20000 || ibat > info->fcc_ua ||
+	    iin > info->pump_ua || info->vbat_regulated || info->iin_regulated)
+		return -1;
+	if (vbat < NABU_FV_UV - 40000 && ibat < info->fcc_ua - 100000 &&
+	    iin < info->pump_ua - 50000)
+		return 1;
+	return 0;
+}
+
+/* Return the next polling interval, or a negative error to leave PPS. */
+static int ln8000_pps_tick(struct ln8000_info *info, int fg_uv)
+{
+	struct power_supply *tcpm = info->typec_psy;
+	union power_supply_propval ibat;
+	int vin, vbat, iin, step, ret, offset;
+
+	if (ln8000_get(tcpm, POWER_SUPPLY_PROP_ONLINE) != NABU_PPS_ONLINE ||
+	    ln8000_get(tcpm, POWER_SUPPLY_PROP_VOLTAGE_NOW) != info->request_uv ||
+	    ln8000_get(tcpm, POWER_SUPPLY_PROP_CURRENT_NOW) != info->pump_ua + NABU_BUCK_UA ||
+	    ln8000_apdo_limit(ln8000_get(tcpm, POWER_SUPPLY_PROP_VOLTAGE_MAX),
+			      ln8000_get(tcpm, POWER_SUPPLY_PROP_CURRENT_MAX)) <
+			      info->pump_ua + NABU_BUCK_UA ||
+	    ln8000_get(info->buck, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR) !=
+			POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE ||
+	    info->fcc_ua > ln8000_battery_limit(info->fg) ||
+	    power_supply_get_property(info->fg, POWER_SUPPLY_PROP_CURRENT_NOW, &ibat))
+		return -ENOTCONN;
+
+	scoped_guard(mutex, &info->irq_lock) {
+		if (info->aborting || ln8000_check_status(info) ||
+		    ln8000_get_adc_data(info, LN8000_ADC_CH_VIN, &vin) ||
+		    ln8000_get_adc_data(info, LN8000_ADC_CH_VBAT, &vbat) ||
+		    ln8000_get_adc_data(info, LN8000_ADC_CH_IIN, &iin))
+			return -EIO;
+		if (abs(vbat - fg_uv) > 150000 || vbat < 3500000 || vbat >= NABU_FV_UV ||
+		    vin > info->vin_ovp_alarm_th || iin > info->iin_ocp_alarm_th ||
+		    abs(vin - info->request_uv) > 800000)
+			return -ERANGE;
+		offset = vin - 2 * vbat;
+		if (!info->chg_en) {
+			if (++info->adjustments > 60 || !ln8000_idle(info->pwr_status))
+				return -ETIMEDOUT;
+			if (offset >= 350000 && offset <= 600000) {
+				if (ln8000_fault(info))
+					return -EIO;
+				return ln8000_start(info) ?: 100;
+			}
+			step = offset < 350000 ? 1 : -1;
+		} else {
+			if (ln8000_fault(info) || offset < -50000 ||
+			    info->pwr_status != LN8000_MASK_SWITCHING_ENABLED ||
+			    ibat.intval > info->fcc_ua + 200000 || iin > info->pump_ua + 150000)
+				return -EIO;
+			info->deadline = jiffies + msecs_to_jiffies(1500);
+			vbat = max(vbat, fg_uv);
+			if (vbat > NABU_FV_UV - 80000 && ibat.intval < 2300000) {
+				if (!info->taper)
+					info->taper = jiffies + msecs_to_jiffies(25000);
+				else if (time_after_eq(jiffies, info->taper))
+					return -ENODATA;
+			} else {
+				info->taper = 0;
+			}
+			step = ln8000_step(info, vbat, ibat.intval, iin);
+		}
+	}
+	if (READ_ONCE(info->aborting) || atomic_read(&info->detached))
+		return -ENOTCONN;
+	if (step || time_after_eq(jiffies, info->refresh)) {
+		ret = ln8000_pps_voltage(info, info->request_uv + step * NABU_PPS_STEP_UV);
+		if (ret)
+			return ret;
+	}
+	return !READ_ONCE(info->chg_en) ? 100 : step ? 200 : 500;
+}
+
+static int ln8000_restore(struct ln8000_info *info)
+{
+	int ret;
+
+	scoped_guard(mutex, &info->irq_lock) {
+		WRITE_ONCE(info->aborting, true);
+		ret = ln8000_stop(info);
+		if (ret)
+			return ret;
+	}
+	ret = ln8000_get(info->typec_psy, POWER_SUPPLY_PROP_ONLINE);
+	if (ret < 0)
+		return ret;
+	if (ret == NABU_PPS_ONLINE) {
+		ret = ln8000_set(info->typec_psy, POWER_SUPPLY_PROP_ONLINE, NABU_FIXED_ONLINE);
+		if (ret)
+			return ret;
+		ret = ln8000_get(info->typec_psy, POWER_SUPPLY_PROP_ONLINE);
+		if (ret < 0 || ret == NABU_PPS_ONLINE)
+			return -EAGAIN;
+	}
+	ret = ln8000_set(info->buck, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+			 POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO);
+	if (!ret) {
+		WRITE_ONCE(info->session, false);
+		pm_relax(info->dev);
+	}
+	return ret;
+}
+
+static void ln8000_charge_work(struct work_struct *work)
+{
+	struct ln8000_info *info = container_of(work, struct ln8000_info, charge_work.work);
+	struct power_supply *tcpm = info->typec_psy;
+	int online, type, vbat, delay = 0, ret;
+
+	if (READ_ONCE(info->suspended))
+		return;
+
+	online = ln8000_get(tcpm, POWER_SUPPLY_PROP_ONLINE);
+	type = ln8000_get(tcpm, POWER_SUPPLY_PROP_USB_TYPE);
+	if (info->usb_present != (online > 0)) {
+		WRITE_ONCE(info->usb_present, online > 0);
+		power_supply_changed(info->psy_chg);
+	}
+
+	if (atomic_xchg(&info->detached, 0) || !online) {
+		WRITE_ONCE(info->blocked, false);
+		info->settle = 0;
+		if (info->session)
+			goto restore;
+		if (!online)
+			return;
+	}
+
+	if (info->session && READ_ONCE(info->aborting))
+		goto restore;
+	if (online <= 0 || (type != POWER_SUPPLY_USB_TYPE_PD_PPS &&
+			    type != POWER_SUPPLY_USB_TYPE_PD_PPS_SPR_AVS)) {
+		info->settle = 0;
+		if (!info->session)
+			return;
+		goto fail;
+	}
+	if (!info->session && (READ_ONCE(info->blocked) || online != NABU_FIXED_ONLINE))
+		return;
+
+	vbat = ln8000_get(info->fg, POWER_SUPPLY_PROP_VOLTAGE_NOW);
+	if (!ln8000_battery_ok(info, vbat, !info->session)) {
+		info->settle = 0;
+		if (info->session)
+			goto fail;
+		delay = 5000;
+		goto requeue;
+	}
+
+	if (!info->session) {
+		if (!info->settle)
+			info->settle = jiffies + msecs_to_jiffies(5000);
+		if (time_before(jiffies, info->settle)) {
+			delay = 500;
+			goto requeue;
+		}
+		pm_stay_awake(info->dev);
+		WRITE_ONCE(info->session, true);
+		WRITE_ONCE(info->aborting, false);
+		ret = ln8000_pps_prepare(info, vbat);
+		if (ret) {
+			dev_warn(info->dev, "PPS preparation failed: %d\n", ret);
+			goto fail;
+		}
+		delay = 200;
+	} else {
+		delay = ln8000_pps_tick(info, vbat);
+		if (delay < 0) {
+			dev_info(info->dev, "leaving PPS: %d\n", delay);
+			goto fail;
+		}
+	}
+	goto requeue;
+
+fail:
+	WRITE_ONCE(info->blocked, !info->thermal_hold);
+restore:
+	info->settle = 0;
+	ret = ln8000_restore(info);
+	delay = ret ? 100 : 1000;
+requeue:
+	if (!READ_ONCE(info->suspended))
+		schedule_delayed_work(&info->charge_work, msecs_to_jiffies(delay));
 }
 
 static int ln8000_charger_get_property(struct power_supply *psy,
-                                       enum power_supply_property prop,
-                                       union power_supply_propval *val)
+				       enum power_supply_property prop,
+				       union power_supply_propval *val)
 {
-    struct ln8000_info *info = power_supply_get_drvdata(psy);
+	struct ln8000_info *info = power_supply_get_drvdata(psy);
+	unsigned int sts;
+	int ret;
 
-    switch (prop) {
-    case POWER_SUPPLY_PROP_STATUS:
-        ln8000_check_status(info);
-        if (ln8000_is_delivering(info))
-            val->intval = POWER_SUPPLY_STATUS_CHARGING;
-        else if (!info->usb_present)
-            val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
-        else
-            val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
-        break;
-    case POWER_SUPPLY_PROP_ONLINE:
-        ln8000_check_status(info);
-        val->intval = ln8000_is_delivering(info) ? 1 : 0;
-        break;
-    case POWER_SUPPLY_PROP_PRESENT:
-        val->intval = info->usb_present;
-        break;
-    case POWER_SUPPLY_PROP_CURRENT_NOW: {
-        int iin;
-        int ret;
-
-        ret = ln8000_get_adc_data(info, LN8000_ADC_CH_IIN, &iin);
-        if (ret)
-            return ret;
-        val->intval = iin;
-        break;
-    }
-    case POWER_SUPPLY_PROP_VOLTAGE_NOW: {
-        int vin;
-        int ret;
-
-        ret = ln8000_get_adc_data(info, LN8000_ADC_CH_VIN, &vin);
-        if (ret)
-            return ret;
-        val->intval = vin;
-        break;
-    }
-    case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
-        val->intval = ln8000_get_vbat_float(info);
-        break;
-    case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
-        val->intval = ln8000_get_iin_limit(info);
-        break;
-    case POWER_SUPPLY_PROP_MODEL_NAME:
-        val->strval = "ln8000";
-        break;
-    default:
-        return -EINVAL;
-    }
-
-    return 0;
-}
-
-static int psy_chg_set_charging_enable(struct ln8000_info *info, int val)
-{
-    int op_mode;
-    int ret;
-
-    if (val) {
-        ln_info("start charging\n");
-        op_mode = LN8000_OPMODE_SWITCHING;
-        /* when the start-up to charging, we need to disable rcp */
-        ln8000_enable_rcp(info, 0);
-    } else {
-        ln_info("stop charging\n");
-        op_mode = LN8000_OPMODE_STANDBY;
-    }
-
-    ret = ln8000_change_opmode(info, op_mode);
-    if (ret) {
-        if (val) {
-            info->chg_en = false;
-            ln_err("failed to change opmode to %d (ret=%d)\n",
-                   op_mode, ret);
-            ln8000_change_opmode(info, LN8000_OPMODE_STANDBY);
-        } else {
-            ln_err("failed to stop charging (ret=%d)\n", ret);
-            /* Keep retrying standby until the hardware acks it. */
-            ln8000_force_standby(info, "stop charging failed");
-        }
-        return ret;
-    }
-    msleep(10);
-    ln8000_update_opmode(info);
-
-    ln8000_print_regmap(info);
-
-    if (val && info->op_mode != LN8000_OPMODE_SWITCHING) {
-        int actual_mode = info->op_mode;
-
-        /*
-         * VIN is not qualified for 2:1 switching (for example a 5 V
-         * adapter). Force standby and do not report a delivered charge.
-         */
-        ln8000_change_opmode(info, LN8000_OPMODE_STANDBY);
-        info->chg_en = false;
-        ln_info("charging requested but op_mode=%d, staying off\n",
-                actual_mode);
-        return -EAGAIN;
-    }
-
-    if (!val) {
-        info->chg_en = false;
-        info->low_iin_cnt = 0;
-        ln8000_enable_rcp(info, 0);
-        ln_info("op_mode=%d chg_en=%d\n", info->op_mode, info->chg_en);
-        return 0;
-    }
-
-    info->chg_en = true;
-    info->low_iin_cnt = 0;
-    /*
-     * Switching is confirmed: unconditionally arm reverse-current
-     * protection. The old heuristic only armed it in a narrow
-     * VIN - 2*VBAT window and used unsigned math, so a 9 V charge
-     * could run with RCP disabled and back-feed VBUS after unplug.
-     */
-    {
-        int rcp_ret = ln8000_enable_rcp(info, true);
-
-        if (rcp_ret < 0) {
-            ln_err("failed to arm rcp: %d\n", rcp_ret);
-        } else {
-            ln_info("armed rcp\n");
-        }
-    }
-    ln_info("op_mode=%d chg_en=%d\n", info->op_mode, info->chg_en);
-
-    return 0;
-}
-
-static int psy_chg_set_present(struct ln8000_info *info, int val)
-{
-    bool usb_present = (bool)val;
-
-    if (usb_present != info->usb_present) {
-        ln_info("changed usb_present [%d] -> [%d]\n", info->usb_present, usb_present);
-        if (usb_present) {
-            ln8000_init_device(info);
-        }
-        info->usb_present = usb_present;
-    }
-
-    return 0;
-}
-
-/*static int psy_chg_set_bus_protection_for_qc3(struct ln8000_info *info, int hvdcp3_type)
-{
-	ln_info("hvdcp3_type: %d\n", hvdcp3_type);
-
-	if (hvdcp3_type == HVDCP3_CLASSA_18W) {
-        ln8000_set_vac_ovp(info, BUS_OVP_FOR_QC);
-        info->vin_ovp_alarm_th = BUS_OVP_ALARM_FOR_QC;
-        ln8000_set_iin_limit(info, BUS_OCP_FOR_QC_CLASS_A - 700000);
-        info->iin_ocp_alarm_th = BUS_OCP_ALARM_FOR_QC_CLASS_A;
-	} else if (hvdcp3_type == HVDCP3_CLASSB_27W) {
-        ln8000_set_vac_ovp(info, BUS_OVP_FOR_QC);
-        info->vin_ovp_alarm_th = BUS_OVP_ALARM_FOR_QC;
-        ln8000_set_iin_limit(info, BUS_OCP_FOR_QC_CLASS_B - 700000);
-        info->iin_ocp_alarm_th = BUS_OCP_ALARM_FOR_QC_CLASS_B;
-	} else if (hvdcp3_type == HVDCP3P5_CLASSA_18W) {
-        ln8000_set_vac_ovp(info, BUS_OVP_FOR_QC);
-        info->vin_ovp_alarm_th = BUS_OVP_ALARM_FOR_QC;
-        ln8000_set_iin_limit(info, BUS_OCP_FOR_QC3P5_CLASS_A - 700000);
-        info->iin_ocp_alarm_th = BUS_OCP_ALARM_FOR_QC3P5_CLASS_A;
-	} else if (hvdcp3_type == HVDCP3P5_CLASSB_27W) {
-        ln8000_set_vac_ovp(info, BUS_OVP_FOR_QC);
-        info->vin_ovp_alarm_th = BUS_OVP_ALARM_FOR_QC;
-        ln8000_set_iin_limit(info, BUS_OCP_FOR_QC3P5_CLASS_B - 700000);
-        info->iin_ocp_alarm_th = BUS_OCP_ALARM_FOR_QC3P5_CLASS_B;
-	} else {
-        ln8000_set_vac_ovp(info, info->pdata->bus_ovp_th);
-        info->vin_ovp_alarm_th = info->pdata->bus_ovp_alarm_th;
-        ln8000_set_iin_limit(info, info->pdata->bus_ocp_th - 700000);
-        info->iin_ocp_alarm_th = info->pdata->bus_ocp_alarm_th;
+	guard(mutex)(&info->irq_lock);
+	switch (prop) {
+	case POWER_SUPPLY_PROP_ONLINE:
+	case POWER_SUPPLY_PROP_STATUS:
+		ret = ln8000_read_reg(info, LN8000_REG_SYS_STS, &sts);
+		if (ret)
+			return ret;
+		if (prop == POWER_SUPPLY_PROP_ONLINE) {
+			if (!ln8000_idle(sts) && !(sts & LN8000_MASK_SWITCHING_ENABLED))
+				return -EBUSY;
+			val->intval = !ln8000_idle(sts) || info->chg_en;
+		} else if (info->chg_en && (sts & LN8000_MASK_SWITCHING_ENABLED)) {
+			val->intval = POWER_SUPPLY_STATUS_CHARGING;
+		} else {
+			val->intval = READ_ONCE(info->usb_present) ?
+				POWER_SUPPLY_STATUS_NOT_CHARGING : POWER_SUPPLY_STATUS_DISCHARGING;
+		}
+		return 0;
+	case POWER_SUPPLY_PROP_PRESENT:
+		val->intval = READ_ONCE(info->usb_present);
+		return 0;
+	case POWER_SUPPLY_PROP_CURRENT_NOW:
+		return ln8000_get_adc_data(info, LN8000_ADC_CH_IIN, &val->intval);
+	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+		return ln8000_get_adc_data(info, LN8000_ADC_CH_VIN, &val->intval);
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
+		val->intval = ln8000_get_vbat_float(info);
+		return val->intval < 0 ? val->intval : 0;
+	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+		val->intval = ln8000_get_iin_limit(info);
+		return val->intval < 0 ? val->intval : 0;
+	case POWER_SUPPLY_PROP_MODEL_NAME:
+		val->strval = "ln8000";
+		return 0;
+	default:
+		return -EINVAL;
 	}
-
-    ln8000_print_regmap(info);
-
-    return 0;
-}*/
-
-static int ln8000_charger_set_property(struct power_supply *psy,
-                                       enum power_supply_property prop,
-                                       const union power_supply_propval *val)
-{
-    struct ln8000_info *info = power_supply_get_drvdata(psy);
-    int ret = 0;
-
-    switch (prop) {
-    case POWER_SUPPLY_PROP_PRESENT:
-        ret = psy_chg_set_present(info, val->intval);
-        break;
-    case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
-        ret = ln8000_set_vbat_float(info, val->intval);
-        break;
-    case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
-        ret = ln8000_set_iin_limit(info, val->intval);
-        break;
-    default:
-        ret = -EINVAL;
-        break;
-    }
-
-    return ret;
-}
-
-static int ln8000_charger_is_writeable(struct power_supply *psy,
-                                       enum power_supply_property prop) {
-    int ret;
-
-    switch (prop) {
-    case POWER_SUPPLY_PROP_PRESENT:
-    case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
-    case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
-        ret = 1;
-        break;
-    default:
-        ret = 0;
-        break;
-    }
-
-    return ret;
 }
 
 static enum power_supply_property ln8000_charger_props[] = {
@@ -1417,214 +1449,61 @@ static int ln8000_read_int_value(struct ln8000_info *info, u32 *reg_val)
 {
     int ret;
 
-    /* pause INT updates */
-    ln8000_update_reg(info, LN8000_REG_TIMER_CTRL, 0x1, 0x1);
-    mdelay(1);
-
-    ret = ln8000_read_reg(info, LN8000_REG_INT1, reg_val);
-
-    /* resume INT updates */
-    ln8000_update_reg(info, LN8000_REG_TIMER_CTRL, 0x1, 0x0);
-
-    return ret;
-}
-
-static void vac_ov_control_work(struct work_struct *work)
-{
-	struct ln8000_info *info = container_of(work, struct ln8000_info, vac_ov_work.work);
-    int i, cnt, ta_detached, delay = 50;
-    u32 sys_st;
-    bool enable_vac_ov = 1;
-
-    ta_detached = 0;
-    cnt = 5000 / delay;
-    for (i = 0; i < cnt; ++i) {
-        ln8000_get_adc_data(info, LN8000_ADC_CH_VIN, &info->vbus_uV);
-        ln8000_read_reg(info, LN8000_REG_SYS_STS, &sys_st);
-
-        if (enable_vac_ov) {
-            /* Check ADC_VIN during the 5sec, if vin higher then 10V, disable to vac_ov */
-            if (info->vbus_uV > 10000000) {
-                enable_vac_ov = 0;
-                ln8000_enable_vac_ov(info, enable_vac_ov);
-                ln_info("vac_ov=disable, vin=%dmV, i=%d, cnt=%d, delay=%d\n", info->vbus_uV/1000, i, cnt, delay);
-            }
-        } else {
-            /* After disabled vac_ov, if ADC_VIN lower then 7V goto the terminate work */
-            if (info->vbus_uV < 7000000) {
-                enable_vac_ov = 1;
-                ln_info("vac_ov=enable, vin=%dmV, i=%d, cnt=%d, delay=%d\n", info->vbus_uV/1000, i, cnt, delay);
-                goto teminate_work;
-            }
-        }
-        /* If judged 3 times by TA disconnected, goto the terminate work */
-        if (sys_st == 0x1) { /* it's means entered shutdown mode */
-            ta_detached += 1;
-            ln_info("sys_st=0x%x, ta_detached=%d\n", sys_st, ta_detached);
-            if (ta_detached > 2) {
-                goto teminate_work;
-            }
-        }
-
-        msleep(delay);
-    }
-
-teminate_work:
-    ln8000_enable_vac_ov(info, 1);
-    info->vac_ov_work_on = 0;
-}
-
-static void check_vac_ov_work(struct ln8000_info *info)
-{
-    u32 sys_st, fault1_st;
-
-    ln8000_read_reg(info, LN8000_REG_SYS_STS, &sys_st);
-    ln8000_read_reg(info, LN8000_REG_FAULT1_STS, &fault1_st);
-
-    if (sys_st == 0x02 && fault1_st == 0x00) {  /* connected valid VBUS */
-        if (info->vac_ov_work_on == 0) {        /* vac_ov_work not worked */
-            schedule_delayed_work(&info->vac_ov_work, msecs_to_jiffies(0));
-            info->vac_ov_work_on = 1;
-            ln_info("schedule_work : vac_ov_work\n");
-        }
-    }
+	ret = ln8000_update_reg(info, LN8000_REG_TIMER_CTRL, BIT(0), BIT(0));
+	if (ret)
+		return ret;
+	usleep_range(1000, 1500);
+	ret = ln8000_read_reg(info, LN8000_REG_INT1, reg_val);
+	if (ln8000_update_reg(info, LN8000_REG_TIMER_CTRL, BIT(0), 0))
+		return -EIO;
+	return ret;
 }
 
 static irqreturn_t ln8000_interrupt_handler(int irq, void *data)
 {
-    struct ln8000_info *info = data;
-    u32 int_reg, int_msk;
-    u8 masked_int;
-    int ret;
-    ln_err("ln8000_interrupt_handler enter!\n");
-    ret = ln8000_read_int_value(info, &int_reg);
-    if (IS_ERR_VALUE((unsigned long)ret)) {
-        ln_err("fail to read INT reg (ret=%d)\n", ret);
-        return IRQ_NONE;
-    }
-    ln8000_read_reg(info, LN8000_REG_INT1_MSK, &int_msk);
-    masked_int = int_reg & ~int_msk;
+	struct ln8000_info *info = data;
+	unsigned int cause;
+	int ret;
 
-    ln_info("int_reg=0x%x, int_msk=0x%x, masked_int=0x%x\n", int_reg, int_msk, masked_int);
-
-    ln8000_print_regmap(info);
-    LN8000_BIT_CHECK(masked_int, 7, "(INT) FAULT_INT");
-    LN8000_BIT_CHECK(masked_int, 6, "(INT) NTC_PROT_INT");
-    LN8000_BIT_CHECK(masked_int, 5, "(INT) CHARGE_PHASE_INT");
-    LN8000_BIT_CHECK(masked_int, 4, "(INT) MODE_INT");
-    LN8000_BIT_CHECK(masked_int, 3, "(INT) REV_CURR_INT");
-    LN8000_BIT_CHECK(masked_int, 2, "(INT) TEMP_INT");
-    LN8000_BIT_CHECK(masked_int, 1, "(INT) ADC_DONE_INT");
-    LN8000_BIT_CHECK(masked_int, 0, "(INT) TIMER_INT");
-    ln8000_check_status(info);
-
-    if (READ_ONCE(info->chg_en)) {
-        if ((masked_int & LN8000_MASK_REV_CURR_INT) || info->iin_rc)
-            ln8000_force_standby(info, "reverse current IRQ/status");
-        else if (info->vac_unplug ||
-                 (info->pwr_status &
-                  (LN8000_MASK_STANDBY_STS | LN8000_MASK_SHUTDOWN_STS)) ||
-                 !(info->pwr_status & LN8000_MASK_SWITCHING_ENABLED))
-            ln8000_force_standby(info, "unplug/mode change IRQ");
-    }
-
-    if (masked_int & LN8000_MASK_FAULT_INT) { /* FAULT_INT */
-        if (info->volt_qual) {
-            ln_info("connected to power_supplier\n");
-        } else {
-            ln_info("FAULT_INT has occurred\n");
-        }
-    }
-    if (masked_int & LN8000_MASK_NTC_PROT_INT) { /* NTC_PROT_INT */
-        ln_info("NTC_PROT_INT has occurred(ntc_fault=%d, ntc_alarm=%d)\n", 
-                info->tbus_tbat_fault, info->tbus_tbat_alarm);
-    }
-    if (masked_int & LN8000_MASK_CHARGE_PHASE_INT) { /* CHARGE_PHASE_INT */
-       if (info->vbat_regulated) {
-           ln_info("CHARGE_PHASE_INT: VFLOAT regulated\n");
-       } else if (info->iin_regulated) {
-           ln_info("CHARGE_PHASE_INT: IIN regulated\n");
-       }
-    }
-    if (masked_int & LN8000_MASK_MODE_INT) { /* MODE_INT */
-        switch(info->pwr_status) {
-        case LN8000_MASK_BYPASS_ENABLED:
-            ln_info("MODE_INT: device in BYPASS mode\n");
-            break;
-        case LN8000_MASK_SWITCHING_ENABLED:
-            ln_info("MODE_INT: device in SWITCHING mode\n");
-            break;
-        case LN8000_MASK_STANDBY_STS:
-            ln_info("MODE_INT: device in STANDBY mode\n");
-            break;
-        case LN8000_MASK_SHUTDOWN_STS:
-            ln_info("MODE_INT: device in SHUTDOWN mode\n");
-            break;
-        default:
-            ln_info("MODE_INT: device in  unknown mode\n");
-            break;
-        }
-    }
-    if (masked_int & LN8000_MASK_TEMP_INT) { /* TEMP_INT */
-        ln_info("TEMP_INT has occurred(tdie_fault=%d, tdie_alarm=%d)\n", 
-                info->tdie_fault, info->tdie_alarm);
-    }
-    if (masked_int & LN8000_MASK_TIMER_INT) { /* TIMER_INT */
-        ln_info("Watchdog timer has expired(wdt_fault=%d)\n", info->wdt_fault);
-    }
-
-    check_vac_ov_work(info);
-
-    return IRQ_HANDLED;
+	guard(mutex)(&info->irq_lock);
+	ret = ln8000_read_int_value(info, &cause);
+	if (info->chg_en && (ret || (cause & LN8000_MASK_REV_CURR_INT) ||
+			     ln8000_check_status(info) || ln8000_fault(info) ||
+			     info->pwr_status != LN8000_MASK_SWITCHING_ENABLED)) {
+		WRITE_ONCE(info->aborting, true);
+		WRITE_ONCE(info->blocked, true);
+		ln8000_stop(info);
+		mod_delayed_work(system_wq, &info->charge_work, 0);
+	}
+	return IRQ_HANDLED;
 }
 
 static int ln8000_irq_init(struct ln8000_info *info)
 {
-    const struct ln8000_platform_data *pdata = info->pdata;
-    int ret;
-    u8 mask;
-    u32 int_reg;
+	const struct ln8000_platform_data *pdata = info->pdata;
+	u8 mask = LN8000_MASK_ADC_DONE_INT | LN8000_MASK_TIMER_INT;
+	unsigned int cause;
+	int ret;
 
-    if (info->pdata->irq_gpio) {
-        info->client->irq = gpiod_to_irq(pdata->irq_gpio);
-        if (info->client->irq < 0) {
-            ln_err("fail to get irq from gpio(irq_gpio=%p)\n", pdata->irq_gpio)
-            info->client->irq = 0;
-            return -EINVAL;
-        }
-        ln_info("mapped GPIO to irq (%d)\n", info->client->irq);
-    }
+	if (pdata->irq_gpio) {
+		ret = gpiod_to_irq(pdata->irq_gpio);
+		if (ret < 0)
+			return ret;
+		info->client->irq = ret;
+	}
 
-    /*
-     * Interrupt mask setting. Keep FAULT, MODE and REV_CURR unmasked so a
-     * reverse-current trip or unexpected mode change wakes the handler even
-     * before the next periodic charge_work tick.
-     */
-    mask = LN8000_MASK_ADC_DONE_INT | LN8000_MASK_TIMER_INT;
-    if (info->pdata->tdie_prot_disable && info->pdata->tdie_reg_disable)
-      mask |= LN8000_MASK_TEMP_INT;
-    if (info->pdata->iin_reg_disable && info->pdata->vbat_reg_disable)
-      mask |= LN8000_MASK_CHARGE_PHASE_INT;
-    if (info->pdata->tbat_mon_disable && info->pdata->tbus_mon_disable)
-        mask |= LN8000_MASK_NTC_PROT_INT;
-    ln8000_write_reg(info, LN8000_REG_INT1_MSK, mask);
-    /* read clear int_reg */
-    ret = ln8000_read_int_value(info, &int_reg);
-    if (IS_ERR_VALUE((unsigned long)ret)) {
-        ln_err("fail to read INT reg (ret=%d)\n", ret);
-        return IRQ_NONE;
-    }
-    ln_info("int1_msk=0x%x\n", mask);
-
-    return 0;
+	/* Keep fault, mode and reverse-current interrupts unmasked. */
+	if (pdata->tdie_prot_disable && pdata->tdie_reg_disable)
+		mask |= LN8000_MASK_TEMP_INT;
+	if (pdata->iin_reg_disable && pdata->vbat_reg_disable)
+		mask |= LN8000_MASK_CHARGE_PHASE_INT;
+	if (pdata->tbat_mon_disable && pdata->tbus_mon_disable)
+		mask |= LN8000_MASK_NTC_PROT_INT;
+	ret = ln8000_write_reg(info, LN8000_REG_INT1_MSK, mask);
+	if (ret)
+		return ret;
+	return ln8000_read_int_value(info, &cause);
 }
-
-static void determine_initial_status(struct ln8000_info *info)
-{
-	if (info->client->irq)
-		ln8000_interrupt_handler(info->client->irq, info);
-}
-
 
 static const struct of_device_id ln8000_dt_match[] = {
     { .compatible = "lionsemi,ln8000" },
@@ -1646,18 +1525,14 @@ static int ln8000_parse_dt(struct ln8000_info *info)
     u32 prop;
     int ret;
 
-    if (np == NULL)
-       return -EINVAL;
+	if (!np)
+		return -EINVAL;
 
-    if (!info->client->irq) {
-        pdata->irq_gpio = gpiod_get(dev, "irq", GPIOD_IN);
-        if (LN8000_USE_GPIO(pdata)) {
-           ln_info("[gpio] found valid GPIO/IRQ descriptor\n");
-        } else {
-           ln_info("[gpio] unspecified or invalid GPIO descriptor\n");
-           pdata->irq_gpio = 0;
-        }
-    }
+	if (!info->client->irq) {
+		pdata->irq_gpio = devm_gpiod_get(dev, "irq", GPIOD_IN);
+		if (IS_ERR(pdata->irq_gpio))
+			return PTR_ERR(pdata->irq_gpio);
+	}
 
     /* device configuration */
     ret = of_property_read_u32(np, "ln8000_charger,bat-ovp-threshold", &prop);
@@ -1708,8 +1583,6 @@ static int ln8000_psy_register(struct ln8000_info *info)
     info->psy_desc.properties	= ln8000_charger_props;
     info->psy_desc.num_properties = ARRAY_SIZE(ln8000_charger_props);
     info->psy_desc.get_property	= ln8000_charger_get_property;
-    info->psy_desc.set_property	= ln8000_charger_set_property;
-    info->psy_desc.property_is_writeable = ln8000_charger_is_writeable;
     info->psy_chg = devm_power_supply_register(&info->client->dev, &info->psy_desc, &info->psy_cfg);
     if (IS_ERR(info->psy_chg)) {
        ln_err("failed to register power supply\n");
@@ -1721,245 +1594,144 @@ static int ln8000_psy_register(struct ln8000_info *info)
     return 0;
 }
 
-static void ln8000_status_changed_worker(struct work_struct *work)
+static int ln8000_notifier_call(struct notifier_block *nb, unsigned long event, void *data)
 {
-	struct ln8000_info *chip = container_of(work, struct ln8000_info,
-						status_changed_work.work);
+	struct ln8000_info *info = container_of(nb, struct ln8000_info, nb);
+	int online;
 
-	power_supply_changed(chip->psy_chg);
-}
+	if (data != info->typec_psy || event != PSY_EVENT_PROP_CHANGED)
+		return NOTIFY_DONE;
 
-static int ln8000_notifier_call(struct notifier_block *nb,
-		unsigned long val, void *v)
-{
-	struct ln8000_info *chip = container_of(nb, struct ln8000_info, nb);
-	struct power_supply *psy = v;
-	union power_supply_propval propval;
-
-	if (psy == chip->typec_psy) {
-		power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &propval);
-
-		chip->status = propval.intval;
-        chip->usb_present = !!propval.intval;
-
-		power_supply_changed(chip->psy_chg);
-
-        if (chip->usb_present) {
-            msleep(100);
-            psy_chg_set_charging_enable(chip, true);
-            if (!READ_ONCE(chip->suspended))
-                schedule_delayed_work(&chip->charge_work, msecs_to_jiffies(0));
-        }
-        else {
-            psy_chg_set_charging_enable(chip, false);
-            //cancel_delayed_work(&chip->charge_work);
-        }
-	}
-
+	online = ln8000_get(info->typec_psy, POWER_SUPPLY_PROP_ONLINE);
+	if (!online)
+		atomic_set(&info->detached, 1);
+	/* Our own PPS requests also generate notifications. */
+	if (!READ_ONCE(info->suspended) &&
+	    (!READ_ONCE(info->session) || !online ||
+	     (online != NABU_PPS_ONLINE && !READ_ONCE(info->aborting))))
+		mod_delayed_work(system_wq, &info->charge_work, 0);
 	return NOTIFY_OK;
 }
 
 static int ln8000_probe(struct i2c_client *client)
 {
-    struct ln8000_info *info;
-    int ret = 0;
+	struct device *dev = &client->dev;
+	struct ln8000_info *info;
+	int ret;
 
-    /* detect device on connected i2c bus */
-    ret = i2c_smbus_read_byte_data(client, LN8000_REG_DEVICE_ID);
-    if (IS_ERR_VALUE((unsigned long)ret)) {
-        dev_err(&client->dev, "fail to detect ln8000 on i2c_bus(addr=0x%x)\n", client->addr);
-        return -ENODEV;
-    }
-    dev_info(&client->dev, "device id=0x%x\n", ret);
+	info = devm_kzalloc(dev, sizeof(*info), GFP_KERNEL);
+	if (!info)
+		return -ENOMEM;
+	info->dev = dev;
+	info->client = client;
+	info->pdata = devm_kzalloc(dev, sizeof(*info->pdata), GFP_KERNEL);
+	if (!info->pdata)
+		return -ENOMEM;
+	ret = ln8000_parse_dt(info);
+	if (ret)
+		return ret;
+	info->regmap = devm_regmap_init_i2c(client, &ln8000_regmap_config);
+	if (IS_ERR(info->regmap))
+		return PTR_ERR(info->regmap);
+	mutex_init(&info->data_lock);
+	mutex_init(&info->i2c_lock);
+	mutex_init(&info->irq_lock);
+	INIT_DELAYED_WORK(&info->charge_work, ln8000_charge_work);
+	INIT_DELAYED_WORK(&info->guard_work, ln8000_guard_work);
+	i2c_set_clientdata(client, info);
 
-    info = devm_kzalloc(&client->dev, sizeof(struct ln8000_info), GFP_KERNEL);
-    if (info == NULL) {
-        dev_err(&client->dev, "%s: fail to alloc devm for ln8000_info\n", __func__);
-        return -ENOMEM;
-    }
+	ret = i2c_smbus_read_byte_data(client, LN8000_REG_DEVICE_ID);
+	if (ret < 0)
+		return dev_err_probe(dev, ret, "cannot read device ID\n");
+	ret = ln8000_change_opmode(info, LN8000_OPMODE_STANDBY);
+	if (ret)
+		return ret;
 
-    info->pdata = devm_kzalloc(&client->dev, sizeof(struct ln8000_platform_data), GFP_KERNEL);
-    if (info->pdata == NULL) {
-       ln_err("fail to alloc devm for ln8000_platform_data\n");
-       kfree(info);
-       return -ENOMEM;
-    }
-    info->dev = &client->dev;
-    info->client = client;
-    ret = ln8000_parse_dt(info);
-    if (IS_ERR_VALUE((unsigned long)ret)) {
-        ln_err("fail to parsed dt\n");
-        goto err_devmem;
-    }
+	info->typec_psy = devm_power_supply_get_by_reference(dev, "usb-tcpm");
+	if (IS_ERR_OR_NULL(info->typec_psy))
+		return dev_err_probe(dev, PTR_ERR_OR_ZERO(info->typec_psy) ?: -EPROBE_DEFER,
+				     "waiting for TCPM\n");
+	info->buck = devm_power_supply_get_by_reference(dev, "xiaomi,switch-charger");
+	if (IS_ERR_OR_NULL(info->buck))
+		return dev_err_probe(dev, PTR_ERR_OR_ZERO(info->buck) ?: -EPROBE_DEFER,
+				     "waiting for SMB5\n");
+	info->fg = devm_power_supply_get_by_reference(dev, "fuel-gauge");
+	if (IS_ERR_OR_NULL(info->fg))
+		return dev_err_probe(dev, PTR_ERR_OR_ZERO(info->fg) ?: -EPROBE_DEFER,
+				     "waiting for fuel gauge\n");
 
-    info->regmap = devm_regmap_init_i2c(client, &ln8000_regmap_config);
-    if (IS_ERR(info->regmap)) {
-       ln_err("fail to initialize regmap\n");
-       ret = PTR_ERR(info->regmap);
-       goto err_devmem;
-    }
-
-    mutex_init(&info->data_lock);
-    mutex_init(&info->i2c_lock);
-    mutex_init(&info->irq_lock);
-    i2c_set_clientdata(client, info);
-
-    ln8000_init_device(info);
-
-    ret = ln8000_psy_register(info);
-    if (ret) {
-       goto err_cleanup;
-    }
-
-    ret = ln8000_irq_init(info);
-    if (ret < 0) {
-      goto err_psy;
-    }
-
-    if (client->irq) {
-		ret = devm_request_threaded_irq(&client->dev, client->irq,
-				NULL, ln8000_interrupt_handler,
-				IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
-				"ln8000-charger-irq", info);
-		if (ret < 0) {
-			ln_err("request irq for irq=%d failed, ret =%d\n",
-							client->irq, ret);
-            goto err_wakeup;
-		}
-		enable_irq_wake(client->irq);
-        INIT_DELAYED_WORK(&info->vac_ov_work, vac_ov_control_work);
-	} else {
-        ln_info("don't support isr(irq=%d)\n", info->client->irq);
-    }
-
-    device_init_wakeup(info->dev, 1);
-
-    determine_initial_status(info);
-
-    info->typec_psy = power_supply_get_by_reference(dev_fwnode(info->dev),
-							"usb-tcpm");
-	if (IS_ERR(info->typec_psy)) {
-		ret = PTR_ERR(info->typec_psy);
-		dev_warn(info->dev, "Failed to get USB Type-C: %d\n", ret);
-		info->typec_psy = NULL;
-	}
-
-	if (info->typec_psy) {
-		INIT_DELAYED_WORK(&info->status_changed_work,
-			ln8000_status_changed_worker);
-        INIT_DELAYED_WORK(&info->charge_work, psy_chg_get_ti_alarm_status);
-
-		info->nb.notifier_call = ln8000_notifier_call;
-		ret = power_supply_reg_notifier(&info->nb);
-		if (ret) {
-			dev_err(info->dev,
-				"Failed to register notifier: %d\n", ret);
-			return ret;
-		}
-
-        if (info->volt_qual) {
-            ln_info("start charging on init\n");
-            psy_chg_set_charging_enable(info, true);
-            schedule_delayed_work(&info->charge_work, msecs_to_jiffies(0));
-        }
-	}
-
-    return 0;
-
-err_wakeup:
-    if (client->irq) {
-       free_irq(client->irq, info);
-       if (info->pdata->irq_gpio) {
-           gpiod_put(info->pdata->irq_gpio);
-       }
-    }
-err_psy:
-    power_supply_unregister(info->psy_chg);
-
-err_cleanup:
-    i2c_set_clientdata(client, NULL);
-    mutex_destroy(&info->data_lock);
-    mutex_destroy(&info->i2c_lock);
-    mutex_destroy(&info->irq_lock);
-err_devmem:
-    kfree(info->pdata);
-    kfree(info);
-
-    return ret;
-}
-
-static void ln8000_remove(struct i2c_client *client)
-{
-    struct ln8000_info *info = i2c_get_clientdata(client);
-
-    WRITE_ONCE(info->suspended, true);
-    if (info->typec_psy) {
-        cancel_delayed_work_sync(&info->charge_work);
-        cancel_delayed_work_sync(&info->status_changed_work);
-    }
-
-    ln8000_change_opmode(info, LN8000_OPMODE_STANDBY);
-
-    if (client->irq) {
-       free_irq(client->irq, info);
-       if (info->pdata->irq_gpio) {
-           gpiod_put(info->pdata->irq_gpio);
-       }
-    }
-
-    power_supply_unregister(info->psy_chg);
-    i2c_set_clientdata(info->client, NULL);
-
-    mutex_destroy(&info->data_lock);
-    mutex_destroy(&info->i2c_lock);
-    mutex_destroy(&info->irq_lock);
-
-    kfree(info->pdata);
-    kfree(info);
-
-    return;
+	ret = ln8000_init_device(info);
+	if (ret)
+		return dev_err_probe(dev, ret, "cannot configure protection\n");
+	ret = ln8000_irq_init(info);
+	if (ret)
+		return ret;
+	if (client->irq <= 0)
+		return dev_err_probe(dev, -EINVAL, "missing protection interrupt\n");
+	ret = devm_request_threaded_irq(dev, client->irq, NULL, ln8000_interrupt_handler,
+					IRQF_TRIGGER_FALLING | IRQF_ONESHOT, "ln8000", info);
+	if (ret)
+		return ret;
+	ret = devm_device_init_wakeup(dev);
+	if (ret)
+		return ret;
+	ret = ln8000_psy_register(info);
+	if (ret)
+		return ret;
+	info->nb.notifier_call = ln8000_notifier_call;
+	ret = power_supply_reg_notifier(&info->nb);
+	if (ret)
+		return ret;
+	schedule_delayed_work(&info->charge_work, 0);
+	return 0;
 }
 
 static void ln8000_shutdown(struct i2c_client *client)
 {
-    struct ln8000_info *info = i2c_get_clientdata(client);
+	struct ln8000_info *info = i2c_get_clientdata(client);
+	int i;
 
-    ln8000_change_opmode(info, LN8000_OPMODE_STANDBY);
+	if (info->stopping)
+		return;
+	info->stopping = true;
+	WRITE_ONCE(info->suspended, true);
+	power_supply_unreg_notifier(&info->nb);
+	disable_irq(client->irq);
+	disable_delayed_work_sync(&info->charge_work);
+	disable_delayed_work_sync(&info->guard_work);
+	for (i = 0; info->session && i < 3; i++) {
+		if (!ln8000_restore(info))
+			break;
+		msleep(100);
+	}
+	if (info->session)
+		dev_err(info->dev, "failed to restore charging at shutdown\n");
 }
 
 #if defined(CONFIG_PM)
 static int ln8000_suspend(struct device *dev)
 {
-    struct ln8000_info *info = dev_get_drvdata(dev);
+	struct ln8000_info *info = dev_get_drvdata(dev);
 
-    WRITE_ONCE(info->suspended, true);
-    if (info->typec_psy) {
-        cancel_delayed_work_sync(&info->charge_work);
-        cancel_delayed_work_sync(&info->status_changed_work);
-    }
-
-    if (device_may_wakeup(dev) && info->client->irq)
-        enable_irq_wake(info->client->irq);
-
-    ln8000_irq_sleep(info, 1);
-
-    return 0;
+	WRITE_ONCE(info->suspended, true);
+	cancel_delayed_work_sync(&info->charge_work);
+	if (info->session) {
+		WRITE_ONCE(info->suspended, false);
+		mod_delayed_work(system_wq, &info->charge_work, 0);
+		return -EBUSY;
+	}
+	disable_irq(info->client->irq);
+	return 0;
 }
 
 static int ln8000_resume(struct device *dev)
 {
-    struct ln8000_info *info = dev_get_drvdata(dev);
+	struct ln8000_info *info = dev_get_drvdata(dev);
 
-    if (device_may_wakeup(dev) && info->client->irq)
-        disable_irq_wake(info->client->irq);
-
-    ln8000_irq_sleep(info, 0);
-
-    WRITE_ONCE(info->suspended, false);
-    if (info->typec_psy && info->chg_en)
-        schedule_delayed_work(&info->charge_work, msecs_to_jiffies(1000));
-
-    return 0;
+	enable_irq(info->client->irq);
+	WRITE_ONCE(info->suspended, false);
+	mod_delayed_work(system_wq, &info->charge_work, 0);
+	return 0;
 }
 
 static const struct dev_pm_ops ln8000_pm_ops = {
@@ -1978,7 +1750,7 @@ static struct i2c_driver ln8000_driver = {
 #endif
     },
     .probe    = ln8000_probe,
-    .remove   = ln8000_remove,
+	.remove   = ln8000_shutdown,
     .shutdown = ln8000_shutdown,
 };
 module_i2c_driver(ln8000_driver);
