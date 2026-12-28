@@ -422,11 +422,17 @@ static int qcom_pmic_typec_source_ready(struct pmic_typec_port *port)
 	if (ret)
 		return ret;
 
+	/*
+	 * PM8150B can latch WATER_DETECTION on a normal Rd attach.
+	 * Like SMB5's Ra/open check, only trust a debounced attachment.
+	 * Reject floating contacts, debug accessories and external VBUS.
+	 */
 	src &= DETECTED_SRC_TYPE_MASK;
 	if ((src != SRC_RD_OPEN && src != SRC_RD_RA_VCONN) ||
 	    !(misc & CC_ATTACHED) || !(misc & SNK_SRC_MODE) ||
-	    (misc & (TYPEC_VBUS_DETECT | TYPEC_VBUS_ERROR_STATUS |
-		     TYPEC_WATER_DETECTION_STATUS)) || !(sm & TYPEC_SM_VBUS_VSAFE0V))
+	    !(misc & TYPEC_DEBOUNCE_DONE) ||
+	    (misc & (TYPEC_VBUS_DETECT | TYPEC_VBUS_ERROR_STATUS)) ||
+	    !(sm & TYPEC_SM_VBUS_VSAFE0V))
 		return -EBUSY;
 
 	return 0;

@@ -3892,6 +3892,13 @@ static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 		case SRC_READY:
 		case SNK_READY:
 			if (port->vdm_state > VDM_STATE_READY) {
+				/* Avoid repeating discovery on every PPS update. */
+				if (type == PD_CTRL_NOT_SUPP && port->ams == DISCOVER_IDENTITY &&
+				    port->tx_sop_type == TCPC_TX_SOP &&
+				    rx_sop_type == TCPC_TX_SOP &&
+				    port->vdm_discovery_state == VDM_DISCOVERY_UNKNOWN)
+					tcpm_update_vdm_discovery_state(port,
+									VDM_DISCOVERY_COMPLETE);
 				port->vdm_state = VDM_STATE_DONE;
 				if (tcpm_vdm_ams(port))
 					tcpm_ams_finish(port);

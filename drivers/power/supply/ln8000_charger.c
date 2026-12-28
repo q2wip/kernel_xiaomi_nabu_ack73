@@ -1143,6 +1143,11 @@ static int ln8000_pps_prepare(struct ln8000_info *info, int vbat)
 	if (ln8000_get(tcpm, POWER_SUPPLY_PROP_ONLINE) != NABU_PPS_ONLINE)
 		return -ENOTCONN;
 
+	/* Let the preceding PD exchange finish before another request. */
+	usleep_range(60000, 65000);
+	if (atomic_read(&info->detached) ||
+	    ln8000_get(tcpm, POWER_SUPPLY_PROP_ONLINE) != NABU_PPS_ONLINE)
+		return -ENOTCONN;
 	info->min_uv = ln8000_get(tcpm, POWER_SUPPLY_PROP_VOLTAGE_MIN);
 	limit = ln8000_apdo_limit(ln8000_get(tcpm, POWER_SUPPLY_PROP_VOLTAGE_MAX),
 				  ln8000_get(tcpm, POWER_SUPPLY_PROP_CURRENT_MAX));
@@ -1154,6 +1159,11 @@ static int ln8000_pps_prepare(struct ln8000_info *info, int vbat)
 	ret = ln8000_set(tcpm, POWER_SUPPLY_PROP_CURRENT_NOW, info->pump_ua + NABU_BUCK_UA);
 	if (ret)
 		return ret;
+	/* Let the preceding PD exchange finish before another request. */
+	usleep_range(60000, 65000);
+	if (atomic_read(&info->detached) ||
+	    ln8000_get(tcpm, POWER_SUPPLY_PROP_ONLINE) != NABU_PPS_ONLINE)
+		return -ENOTCONN;
 	info->adjustments = 0;
 	info->taper = 0;
 	return ln8000_pps_voltage(info, rounddown(2 * vbat + 400000, NABU_PPS_STEP_UV));
