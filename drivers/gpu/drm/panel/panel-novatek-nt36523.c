@@ -21,6 +21,7 @@
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_of.h>
+#include <drm/drm_notifier.h>
 #include <drm/drm_panel.h>
 
 #include <linux/input/nt36523_panel.h>
@@ -39,6 +40,8 @@ struct panel_info {
 
 	int refresh_rate;
 	bool power_kept;
+	struct notifier_block idle_nb;
+	bool sleep_pending;
 };
 
 struct panel_desc {
@@ -1326,17 +1329,9 @@ static int nt36523_prepare(struct drm_panel *panel)
 	return 0;
 }
 
-static int nt36523_disable(struct drm_panel *panel)
+static int nt36523_display_sleep(struct panel_info *pinfo)
 {
-	struct panel_info *pinfo = to_panel_info(panel);
-	nt36523_powerdown_cb_t cb;
 	int i;
-
-	if (READ_ONCE(nt36523_doubleclick_enabled)) {
-		cb = READ_ONCE(nt36523_powerdown_cb);
-		if (cb)
-			cb();
-	}
 
 	for (i = 0; i < DSI_NUM_MIN + pinfo->desc->is_dual_dsi; i++) {
 		struct mipi_dsi_multi_context dsi_ctx = { .dsi = pinfo->dsi[i]};
@@ -1355,10 +1350,49 @@ static int nt36523_disable(struct drm_panel *panel)
 	return 0;
 }
 
+static int nt36523_video_idle(struct notifier_block *nb, unsigned long event,
+			       void *data)
+{
+	struct panel_info *pinfo = container_of(nb, struct panel_info, idle_nb);
+
+	if (event != MI_DRM_EVENT_VIDEO_STOPPED || !pinfo->sleep_pending)
+		return NOTIFY_DONE;
+
+	pinfo->sleep_pending = false;
+	nt36523_display_sleep(pinfo);
+	return NOTIFY_OK;
+}
+
+static int nt36523_disable(struct drm_panel *panel)
+{
+	struct panel_info *pinfo = to_panel_info(panel);
+	nt36523_powerdown_cb_t cb;
+
+	if (READ_ONCE(nt36523_doubleclick_enabled)) {
+		cb = READ_ONCE(nt36523_powerdown_cb);
+		if (cb) {
+			cb();
+			/*
+			 * Arm the touch controller with scanout running. On Nabu
+			 * the panel must then receive 0x28/0x10 with video stopped,
+			 * or the firmware never reports a double tap.
+			 */
+			if (pinfo->idle_nb.notifier_call) {
+				pinfo->sleep_pending = true;
+				return 0;
+			}
+		}
+	}
+
+	return nt36523_display_sleep(pinfo);
+}
+
 static int nt36523_unprepare(struct drm_panel *panel)
 {
 	struct panel_info *pinfo = to_panel_info(panel);
 
+	/* Do not carry a missed notification into the next blank cycle. */
+	pinfo->sleep_pending = false;
 	if (READ_ONCE(nt36523_doubleclick_enabled)) {
 		/*
 		 * Keep vddio on and explicitly leave reset deasserted so the TDDI
@@ -1380,6 +1414,8 @@ static void nt36523_remove(struct mipi_dsi_device *dsi)
 {
 	struct panel_info *pinfo = mipi_dsi_get_drvdata(dsi);
 
+	if (IS_REACHABLE(CONFIG_DRM_MI_NOTIFIER) && pinfo->idle_nb.notifier_call)
+		mi_drm_unregister_client(&pinfo->idle_nb);
 	drm_panel_remove(&pinfo->panel);
 }
 
@@ -1609,6 +1645,15 @@ static int nt36523_probe(struct mipi_dsi_device *dsi)
 		ret = devm_mipi_dsi_attach(dev, pinfo->dsi[i]);
 		if (ret < 0)
 			return dev_err_probe(dev, ret, "cannot attach to DSI%d host.\n", i);
+	}
+
+	if (IS_REACHABLE(CONFIG_DRM_MI_NOTIFIER) && pinfo->desc == &nabu_csot_desc) {
+		pinfo->idle_nb.notifier_call = nt36523_video_idle;
+		ret = mi_drm_register_client(&pinfo->idle_nb);
+		if (ret) {
+			pinfo->idle_nb.notifier_call = NULL;
+			dev_warn(dev, "Cannot defer panel sleep for DT2W: %d\n", ret);
+		}
 	}
 
 	return 0;

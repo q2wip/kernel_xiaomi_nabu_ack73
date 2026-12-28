@@ -23,6 +23,9 @@
 /* A hardware display blank early change occurred */
 #define MI_DRM_EARLY_EVENT_BLANK        0x02
 
+/* Video has stopped but the DSI command engine and IRQs are still live. */
+#define MI_DRM_EVENT_VIDEO_STOPPED      0x03
+
 enum drm_notifier_data {
 	/* panel: power on */
 	MI_DRM_BLANK_UNBLANK,

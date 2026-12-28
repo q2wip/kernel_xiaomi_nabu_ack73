@@ -392,6 +392,9 @@ static void dsi_mgr_bridge_post_disable(struct drm_bridge *bridge,
 			pr_err("%s: host1 disable failed, %d\n", __func__, ret);
 	}
 
+	/* Nabu TDDI needs Sleep In between video stop and IRQ teardown. */
+	mi_drm_notifier_call_chain(MI_DRM_EVENT_VIDEO_STOPPED, &notifier_data);
+
 	msm_dsi_host_disable_irq(host);
 	if (is_bonded_dsi && msm_dsi1)
 		msm_dsi_host_disable_irq(msm_dsi1->host);
