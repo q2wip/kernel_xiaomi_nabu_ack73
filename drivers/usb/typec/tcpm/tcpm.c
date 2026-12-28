@@ -462,6 +462,7 @@ enum aug_req_type {
 };
 
 struct nabu_auth {
+	struct completion discovered;
 	struct device *pd;
 	struct device *role;
 	struct power_supply *usb;
@@ -2023,6 +2024,9 @@ static void tcpm_queue_vdm(struct tcpm_port *port, const u32 header,
 
 	mod_vdm_delayed_work(port, 0);
 }
+
+static int tcpm_dr_set_role(struct tcpm_port *port, enum typec_data_role data,
+			    bool nabu_only);
 
 #include "tcpm_nabu.h"
 
@@ -7518,13 +7522,22 @@ unlock:
 	mutex_unlock(&port->lock);
 }
 
-static int tcpm_dr_set(struct typec_port *p, enum typec_data_role data)
+static int tcpm_dr_set_role(struct tcpm_port *port, enum typec_data_role data,
+			    bool nabu_only)
 {
-	struct tcpm_port *port = typec_get_drvdata(p);
+	u16 adapter = 0;
 	int ret;
 
 	mutex_lock(&port->swap_lock);
 	mutex_lock(&port->lock);
+
+	if (nabu_only) {
+		ret = nabu_dr_check(port);
+		if (ret)
+			goto port_unlock;
+		adapter = port->nabu->adapter;
+		reinit_completion(&port->nabu->discovered);
+	}
 
 	if (port->typec_caps.data != TYPEC_PORT_DRD) {
 		ret = -EINVAL;
@@ -7580,6 +7593,21 @@ static int tcpm_dr_set(struct typec_port *p, enum typec_data_role data)
 	else
 		ret = port->swap_status;
 
+	/*
+	 * DR_SWAP clears the old session. Wait for fresh SOP discovery before
+	 * batterysecret starts its first transaction, without holding port->lock.
+	 */
+	if (nabu_only && !ret) {
+		if (!wait_for_completion_timeout(&port->nabu->discovered,
+						 msecs_to_jiffies(1500)))
+			ret = -ETIMEDOUT;
+		mutex_lock(&port->lock);
+		if (!nabu_sink(port) || port->data_role != data ||
+		    !port->nabu->connected || port->nabu->adapter != adapter)
+			ret = -ENOTCONN;
+		mutex_unlock(&port->lock);
+	}
+
 	port->non_pd_role_swap = false;
 	goto swap_unlock;
 
@@ -7588,6 +7616,11 @@ port_unlock:
 swap_unlock:
 	mutex_unlock(&port->swap_lock);
 	return ret;
+}
+
+static int tcpm_dr_set(struct typec_port *p, enum typec_data_role data)
+{
+	return tcpm_dr_set_role(typec_get_drvdata(p), data, false);
 }
 
 static int tcpm_pr_set(struct typec_port *p, enum typec_role role)

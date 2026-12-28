@@ -92,6 +92,7 @@ static void nabu_discovered(struct tcpm_port *port)
 		if (port->mode_data.svids[i] == NABU_SVID) {
 			a->connected = true;
 			a->reply = NABU_CONNECTED;
+			complete(&a->discovered);
 			power_supply_changed(a->usb);
 			return;
 		}
@@ -105,6 +106,7 @@ static void nabu_request_failed(struct tcpm_port *port)
 	if (a->pending == NABU_SEED || a->pending == NABU_AUTH)
 		nabu_clear(port);
 	a->pending = 0;
+	dev_warn_ratelimited(port->dev, "Nabu adapter transaction failed\n");
 	a->reply = NABU_FAILED;
 }
 
@@ -151,6 +153,7 @@ static bool nabu_receive(struct tcpm_port *port, const u32 *p, int cnt,
 	}
 
 	a->pending = 0;
+	dev_info_ratelimited(port->dev, "Nabu adapter reply %u\n", cmd);
 	a->reply = cmd;
 	if (cmd == NABU_SEED)
 		a->seeded = true;
@@ -167,7 +170,7 @@ static int nabu_parse(const char *buf, size_t len, u32 *words)
 	u8 bytes[16];
 	int cmd, i;
 
-	if (len && buf[len - 1] == '\n')
+	if (len && (buf[len - 1] == '\n' || !buf[len - 1]))
 		len--;
 	if (len < 3 || buf[1] != ',' || buf[0] < '1' || buf[0] > '7')
 		return -EINVAL;
@@ -199,8 +202,10 @@ static ssize_t request_vdm_cmd_store(struct device *dev, struct device_attribute
 	if (!nabu_daemon())
 		return -EACCES;
 	cmd = nabu_parse(buf, len, words);
-	if (cmd < 0)
+	if (cmd < 0) {
+		dev_warn_ratelimited(port->dev, "Nabu adapter invalid command length %zu\n", len);
 		return cmd;
+	}
 
 	guard(mutex)(&port->lock);
 	if (!nabu_sink(port) || !a->connected)
@@ -221,6 +226,7 @@ static ssize_t request_vdm_cmd_store(struct device *dev, struct device_attribute
 	}
 
 	count = cmd <= NABU_TEMP ? 0 : cmd <= NABU_AUTH ? 4 : 1;
+	dev_info_ratelimited(port->dev, "Nabu adapter request %d\n", cmd);
 	a->pending = cmd;
 	a->reply = NABU_CONNECTED;
 	tcpm_queue_vdm(port, NABU_REQUEST | cmd, words, count, TCPC_TX_SOP);
@@ -264,7 +270,7 @@ static ssize_t nabu_result(struct tcpm_port *port, const char *buf, size_t len, 
 
 	if (!nabu_daemon())
 		return -EACCES;
-	if ((len != 1 && (len != 2 || buf[1] != '\n')) ||
+	if ((len != 1 && (len != 2 || (buf[1] && buf[1] != '\n'))) ||
 	    (buf[0] != '0' && buf[0] != '1') || kstrtobool(buf, &pass))
 		return -EINVAL;
 
@@ -385,7 +391,40 @@ static ssize_t data_role_show(struct device *dev, struct device_attribute *attr,
 	guard(mutex)(&port->lock);
 	return sysfs_emit(buf, "%s", port->data_role == TYPEC_HOST ? "host" : "device");
 }
-static DEVICE_ATTR_RO(data_role);
+
+/* Called under both TCPM locks. Never enter the non-PD reset fallback. */
+static int nabu_dr_check(struct tcpm_port *port)
+{
+	struct nabu_auth *a = port->nabu;
+
+	if (!a || !a->connected || !a->adapter || !nabu_sink(port) ||
+	    !port->pd_capable || port->vbus_source || !port->nr_source_caps ||
+	    !(port->source_caps[0] & PDO_FIXED_DATA_SWAP))
+		return -ENOTCONN;
+	if (port->state != SNK_READY || port->pps_data.active ||
+	    port->ams != NONE_AMS || port->swap_pending || a->pending ||
+	    port->vdm_sm_running || port->vdm_state > VDM_STATE_DONE)
+		return -EBUSY;
+	return 0;
+}
+
+static ssize_t data_role_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t len)
+{
+	struct tcpm_port *port = dev_get_drvdata(dev);
+	int ret;
+
+	if (!nabu_daemon())
+		return -EACCES;
+	/* The vendor service requests DFP while continuing to draw power. */
+	if ((len != 4 && (len != 5 || (buf[4] && buf[4] != '\n'))) ||
+	    memcmp(buf, "host", 4))
+		return -EINVAL;
+	ret = tcpm_dr_set_role(port, TYPEC_HOST, true);
+	dev_info_ratelimited(port->dev, "Nabu adapter data role request: %d\n", ret);
+	return ret ? ret : len;
+}
+static DEVICE_ATTR_RW(data_role);
 
 static ssize_t real_type_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
@@ -463,6 +502,7 @@ static int nabu_register(struct tcpm_port *port)
 	struct power_supply *usb;
 	int ret;
 
+	init_completion(&a->discovered);
 	ret = class_register(&nabu_pd_class);
 	if (ret)
 		return ret;
