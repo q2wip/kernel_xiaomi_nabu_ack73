@@ -787,10 +787,19 @@ static int smb_get_property(struct power_supply *psy,
 		return smb_get_prop_status(chip, &val->intval);
 	case POWER_SUPPLY_PROP_HEALTH:
 		return smb_get_prop_health(chip, &val->intval);
-	case POWER_SUPPLY_PROP_USB_TYPE:
+	case POWER_SUPPLY_PROP_USB_TYPE: {
+		int ret;
+
 		if (smb_pd_limit(chip, &val->intval) > 0)
 			return 0;
-		return smb_apsd_get_charger_type(chip, &val->intval);
+		ret = smb_apsd_get_charger_type(chip, &val->intval);
+		/* Keep USBIN events readable while BC1.2 detection is pending. */
+		if (chip->tcpm && ret == -EAGAIN) {
+			val->intval = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+			return 0;
+		}
+		return ret;
+	}
 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
 		val->intval = READ_ONCE(chip->inhibited) ?
 			POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE :
