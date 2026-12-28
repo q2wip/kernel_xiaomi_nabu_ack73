@@ -1014,11 +1014,16 @@ static bool ln8000_idle(unsigned int status)
 	       !(status & (LN8000_MASK_SWITCHING_ENABLED | LN8000_MASK_BYPASS_ENABLED));
 }
 
-static bool ln8000_fault(struct ln8000_info *info)
+static bool ln8000_supply_fault(struct ln8000_info *info)
 {
-	return !info->volt_qual || info->iin_rc || info->vac_unplug || info->iin_oc ||
+	return !info->volt_qual || info->vac_unplug || info->iin_oc ||
 	       info->wdt_fault || info->tdie_fault || info->tdie_alarm ||
 	       info->tbus_tbat_fault || info->tbus_tbat_alarm;
+}
+
+static bool ln8000_fault(struct ln8000_info *info)
+{
+	return info->iin_rc || ln8000_supply_fault(info);
 }
 
 /* irq_lock protects hardware transitions. Never wait on TCPM with it held. */
@@ -1048,8 +1053,8 @@ static int ln8000_stop(struct ln8000_info *info)
 static void ln8000_guard_work(struct work_struct *work)
 {
 	struct ln8000_info *info = container_of(work, struct ln8000_info, guard_work.work);
-	int vin, iin, vbat;
-	unsigned int ctrl;
+	int vin = -1, iin = -1, vbat = -1;
+	unsigned int ctrl = 0;
 
 	guard(mutex)(&info->irq_lock);
 	if (!info->chg_en)
@@ -1067,6 +1072,9 @@ static void ln8000_guard_work(struct work_struct *work)
 	    vin < 2 * vbat - 50000 || vin > info->vin_ovp_alarm_th ||
 	    vbat > NABU_FV_UV || iin > info->iin_ocp_alarm_th ||
 	    (iin < 100000 && ++info->low_iin_cnt >= 2)) {
+		dev_warn_ratelimited(info->dev,
+				     "guard stop: ctrl=%x mode=%x fault=%d vin=%d vbat=%d iin=%d\n",
+				     ctrl, info->pwr_status, ln8000_fault(info), vin, vbat, iin);
 		WRITE_ONCE(info->aborting, true);
 		WRITE_ONCE(info->blocked, true);
 		ln8000_stop(info);
@@ -1128,15 +1136,25 @@ static int ln8000_pps_voltage(struct ln8000_info *info, int uv)
 	return 0;
 }
 
-static int ln8000_pps_prepare(struct ln8000_info *info, int vbat)
+static int ln8000_pps_prepare(struct ln8000_info *info)
 {
 	struct power_supply *tcpm = info->typec_psy;
-	int ret, limit;
+	int ret, limit, vbat;
 
 	ret = ln8000_set(info->buck, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 			 POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE);
 	if (ret)
 		return ret;
+
+	/* Let the gauge sample VBAT without the buck's charging current. */
+	msleep(1200);
+	if (atomic_read(&info->detached) ||
+	    ln8000_get(tcpm, POWER_SUPPLY_PROP_ONLINE) != NABU_FIXED_ONLINE)
+		return -ENOTCONN;
+	vbat = ln8000_get(info->fg, POWER_SUPPLY_PROP_VOLTAGE_NOW);
+	if (!ln8000_battery_ok(info, vbat, true))
+		return -ERANGE;
+
 	ret = ln8000_set(tcpm, POWER_SUPPLY_PROP_ONLINE, NABU_PPS_ONLINE);
 	if (ret)
 		return ret;
@@ -1167,6 +1185,40 @@ static int ln8000_pps_prepare(struct ln8000_info *info, int vbat)
 	info->adjustments = 0;
 	info->taper = 0;
 	return ln8000_pps_voltage(info, rounddown(2 * vbat + 400000, NABU_PPS_STEP_UV));
+}
+
+/*
+ * After unplug, REV_IIN can remain latched in standby across an OTG
+ * session. Only rearm at a qualified PPS bias, with the converter off.
+ * As on initial probe, reset the detector in standby and recheck.
+ */
+static int ln8000_rearm(struct ln8000_info *info)
+{
+	unsigned int ctrl;
+	int ret;
+
+	lockdep_assert_held(&info->irq_lock);
+	if (ln8000_supply_fault(info))
+		return -EIO;
+	if (!info->iin_rc)
+		return 0;
+	if (info->chg_en || !ln8000_idle(info->pwr_status) ||
+	    atomic_read(&info->detached) ||
+	    ln8000_read_reg(info, LN8000_REG_SYS_CTRL, &ctrl) ||
+	    !(ctrl & BIT(LN8000_BIT_STANDBY_EN)) ||
+	    ln8000_get(info->typec_psy, POWER_SUPPLY_PROP_ONLINE) != NABU_PPS_ONLINE)
+		return -EBUSY;
+
+	ret = ln8000_enable_rcp(info, false);
+	if (ret)
+		return ret;
+	usleep_range(10000, 11000);
+	if (ln8000_check_status(info) || !ln8000_idle(info->pwr_status) ||
+	    ln8000_fault(info) || atomic_read(&info->detached))
+		return -EIO;
+
+	dev_info(info->dev, "reset standby reverse-current detector before PPS\n");
+	return 0;
 }
 
 static int ln8000_start(struct ln8000_info *info)
@@ -1210,7 +1262,7 @@ static int ln8000_step(struct ln8000_info *info, int vbat, int ibat, int iin)
 	    iin > info->pump_ua || info->vbat_regulated || info->iin_regulated)
 		return -1;
 	if (vbat < NABU_FV_UV - 40000 && ibat < info->fcc_ua - 100000 &&
-	    iin < info->pump_ua - 50000)
+	    iin < info->pump_ua - 100000)
 		return 1;
 	return 0;
 }
@@ -1238,27 +1290,38 @@ static int ln8000_pps_tick(struct ln8000_info *info, int fg_uv)
 		if (info->aborting || ln8000_check_status(info) ||
 		    ln8000_get_adc_data(info, LN8000_ADC_CH_VIN, &vin) ||
 		    ln8000_get_adc_data(info, LN8000_ADC_CH_VBAT, &vbat) ||
-		    ln8000_get_adc_data(info, LN8000_ADC_CH_IIN, &iin))
+		    ln8000_get_adc_data(info, LN8000_ADC_CH_IIN, &iin)) {
+			dev_warn(info->dev, "PPS sample failed: abort=%d\n", info->aborting);
 			return -EIO;
+		}
 		if (abs(vbat - fg_uv) > 150000 || vbat < 3500000 || vbat >= NABU_FV_UV ||
 		    vin > info->vin_ovp_alarm_th || iin > info->iin_ocp_alarm_th ||
-		    abs(vin - info->request_uv) > 800000)
+		    abs(vin - info->request_uv) > 800000) {
+			dev_warn(info->dev, "PPS range: vin=%d target=%d vbat=%d fg=%d iin=%d\n",
+				 vin, info->request_uv, vbat, fg_uv, iin);
 			return -ERANGE;
+		}
 		offset = vin - 2 * vbat;
 		if (!info->chg_en) {
 			if (++info->adjustments > 60 || !ln8000_idle(info->pwr_status))
 				return -ETIMEDOUT;
 			if (offset >= 350000 && offset <= 600000) {
-				if (ln8000_fault(info))
-					return -EIO;
+				ret = ln8000_rearm(info);
+				if (ret)
+					return ret;
 				return ln8000_start(info) ?: 100;
 			}
 			step = offset < 350000 ? 1 : -1;
 		} else {
 			if (ln8000_fault(info) || offset < -50000 ||
 			    info->pwr_status != LN8000_MASK_SWITCHING_ENABLED ||
-			    ibat.intval > info->fcc_ua + 200000 || iin > info->pump_ua + 150000)
+			    ibat.intval > info->fcc_ua + 200000 || iin > info->pump_ua + 150000) {
+				dev_warn(info->dev,
+					 "PPS stop: mode=%x fault=%d rc=%d vin=%d vbat=%d ibat=%d iin=%d\n",
+					 info->pwr_status, ln8000_fault(info), info->iin_rc,
+					 vin, vbat, ibat.intval, iin);
 				return -EIO;
+			}
 			info->deadline = jiffies + msecs_to_jiffies(1500);
 			vbat = max(vbat, fg_uv);
 			if (vbat > NABU_FV_UV - 80000 && ibat.intval < 2300000) {
@@ -1368,7 +1431,7 @@ static void ln8000_charge_work(struct work_struct *work)
 		pm_stay_awake(info->dev);
 		WRITE_ONCE(info->session, true);
 		WRITE_ONCE(info->aborting, false);
-		ret = ln8000_pps_prepare(info, vbat);
+		ret = ln8000_pps_prepare(info);
 		if (ret) {
 			dev_warn(info->dev, "PPS preparation failed: %d\n", ret);
 			goto fail;
@@ -1480,6 +1543,8 @@ static irqreturn_t ln8000_interrupt_handler(int irq, void *data)
 	if (info->chg_en && (ret || (cause & LN8000_MASK_REV_CURR_INT) ||
 			     ln8000_check_status(info) || ln8000_fault(info) ||
 			     info->pwr_status != LN8000_MASK_SWITCHING_ENABLED)) {
+		dev_warn_ratelimited(info->dev, "IRQ stop: cause=%x mode=%x fault=%d\n",
+				     ret ? 0 : cause, info->pwr_status, ln8000_fault(info));
 		WRITE_ONCE(info->aborting, true);
 		WRITE_ONCE(info->blocked, true);
 		ln8000_stop(info);
