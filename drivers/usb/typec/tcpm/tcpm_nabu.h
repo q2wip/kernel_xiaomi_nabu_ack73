@@ -273,12 +273,22 @@ static DEVICE_ATTR_ADMIN_RW(request_vdm_cmd);
 static ssize_t nabu_result(struct tcpm_port *port, const char *buf, size_t len, bool usb)
 {
 	struct nabu_auth *a = port->nabu;
+	size_t n;
 	bool pass;
 
 	if (!nabu_daemon())
 		return -EACCES;
-	if ((len != 1 && (len != 2 || (buf[1] && buf[1] != '\n'))) ||
-	    (buf[0] != '0' && buf[0] != '1') || kstrtobool(buf, &pass))
+	/*
+	 * The vendor service writes a fixed buffer (70 bytes on USB).
+	 * Like the original power_supply ABI, parse only the terminated
+	 * decimal string. Require exactly one binary digit, optionally LF.
+	 */
+	if (!len || len > 70)
+		return -EINVAL;
+	n = strnlen(buf, len);
+	if (n == 2 && buf[1] == '\n')
+		n--;
+	if (n != 1 || (buf[0] != '0' && buf[0] != '1') || kstrtobool(buf, &pass))
 		return -EINVAL;
 
 	guard(mutex)(&port->lock);
@@ -306,6 +316,16 @@ static ssize_t nabu_result(struct tcpm_port *port, const char *buf, size_t len, 
 	return len;
 }
 
+static bool nabu_vote(struct tcpm_port *port, bool vote)
+{
+	struct nabu_auth *a = port->nabu;
+
+	if (a->verified)
+		return true;
+	return vote && a->response_read && nabu_sink(port) && a->connected &&
+	       !time_after_eq(jiffies, a->expires) && nabu_daemon();
+}
+
 static ssize_t usbpd_verifed_store(struct device *dev, struct device_attribute *attr,
 				   const char *buf, size_t len)
 {
@@ -317,7 +337,9 @@ static ssize_t usbpd_verifed_show(struct device *dev, struct device_attribute *a
 {
 	struct tcpm_port *port = dev_get_drvdata(dev);
 
-	return sysfs_emit(buf, "%d\n", READ_ONCE(port->nabu->verified));
+	/* Let the service read back its own vote before the second write. */
+	guard(mutex)(&port->lock);
+	return sysfs_emit(buf, "%d\n", nabu_vote(port, port->nabu->pd_ok));
 }
 static DEVICE_ATTR_ADMIN_RW(usbpd_verifed);
 
@@ -455,7 +477,9 @@ static ssize_t pd_authentication_show(struct device *dev, struct device_attribut
 {
 	struct tcpm_port *port = power_supply_get_drvdata(dev_get_drvdata(dev));
 
-	return sysfs_emit(buf, "%d\n", READ_ONCE(port->nabu->verified));
+	/* Let the service read back its own vote before the second write. */
+	guard(mutex)(&port->lock);
+	return sysfs_emit(buf, "%d\n", nabu_vote(port, port->nabu->usb_ok));
 }
 static DEVICE_ATTR_ADMIN_RW(pd_authentication);
 
