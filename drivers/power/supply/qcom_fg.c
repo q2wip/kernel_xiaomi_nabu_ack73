@@ -191,6 +191,8 @@ struct fg_dma_partition {
 };
 
 struct qcom_fg_chip {
+	struct power_supply_desc batt_desc;
+	bool packs_verified;
 	struct device *dev;
 	unsigned int base;
 	struct regmap *regmap;
@@ -1153,6 +1155,7 @@ static enum power_supply_property qcom_fg_props[] = {
 	POWER_SUPPLY_PROP_TEMP_MAX,
 	POWER_SUPPLY_PROP_TEMP_ALERT_MIN,
 	POWER_SUPPLY_PROP_TEMP_ALERT_MAX,
+	POWER_SUPPLY_PROP_AUTHENTIC, /* Last, only exposed on Nabu. */
 };
 
 static int qcom_fg_get_property(struct power_supply *psy,
@@ -1165,6 +1168,9 @@ static int qcom_fg_get_property(struct power_supply *psy,
 	dev_dbg(chip->dev, "Getting property: %d", psp);
 
 	switch (psp) {
+	case POWER_SUPPLY_PROP_AUTHENTIC:
+		val->intval = READ_ONCE(chip->packs_verified);
+		break;
 	case POWER_SUPPLY_PROP_STATUS:
 		/* Status is derived from charger state, online and FG current. */
 		if (READ_ONCE(chip->status) != POWER_SUPPLY_STATUS_UNKNOWN) {
@@ -2887,10 +2893,33 @@ static int qcom_fg_notifier_call(struct notifier_block *nb,
 	return NOTIFY_OK;
 }
 
+/* The bootloader reports authentication and ROM detection for each pack. */
+static bool nabu_packs_verified(const char *args)
+{
+	static const char key[] = "androidboot.batt_verified_result=";
+	bool found = false;
+	size_t len;
+
+	while (*args) {
+		args += strspn(args, " \t");
+		len = strcspn(args, " \t");
+		if (!strncmp(args, key, sizeof(key) - 1)) {
+			if (found || len != sizeof(key) - 1 + 4 ||
+			    memcmp(args + sizeof(key) - 1, "1111", 4))
+				return false;
+			found = true;
+		}
+		args += len;
+	}
+	return found;
+}
+
 static int qcom_fg_gen4_hw_init(struct qcom_fg_chip *chip)
 {
 	struct device_node *node = chip->dev->of_node;
 	const struct qcom_spmi_pmic *pmic;
+	const char *args;
+	bool ready;
 	int ret;
 
 	if (of_find_property(node, "nvmem", NULL)) {
@@ -2944,6 +2973,7 @@ static int qcom_fg_gen4_hw_init(struct qcom_fg_chip *chip)
 	chip->gen4_sram_ok = true;
 
 	ret = qcom_fg_gen4_load_profile(chip);
+	ready = !ret && of_property_present(node, "qcom,fg-profile-data");
 	if (ret)
 		dev_warn(chip->dev,
 			 "Failed to load battery profile, continuing: %d\n",
@@ -2953,6 +2983,7 @@ static int qcom_fg_gen4_hw_init(struct qcom_fg_chip *chip)
 		msleep(1000);
 
 	ret = qcom_fg_gen4_configure_params(chip);
+	ready = ready && !ret;
 	if (ret)
 		dev_warn(chip->dev,
 			 "Failed to configure FG parameters: %d\n", ret);
@@ -2961,6 +2992,16 @@ static int qcom_fg_gen4_hw_init(struct qcom_fg_chip *chip)
 	if (ret)
 		dev_warn(chip->dev,
 			 "Failed to initialize FG capacity: %d\n", ret);
+
+	if (chip->batt_desc.num_properties == ARRAY_SIZE(qcom_fg_props)) {
+		ready = ready && !ret && of_chosen &&
+			!of_property_read_string(of_chosen, "bootargs", &args) &&
+			nabu_packs_verified(args);
+		WRITE_ONCE(chip->packs_verified, ready);
+		dev_info(chip->dev, "Nabu bootloader pack verification and FG ready: %d\n",
+			 ready);
+		power_supply_changed(chip->batt_psy);
+	}
 
 	ret = qcom_fg_gen4_restore_cycle_count(chip);
 	if (ret)
@@ -3051,8 +3092,11 @@ static int qcom_fg_probe(struct platform_device *pdev)
 	supply_config.drv_data = chip;
 	supply_config.fwnode = dev_fwnode(&pdev->dev);
 
+	chip->batt_desc = batt_psy_desc;
+	if (!chip->gen4 || !of_device_is_compatible(of_root, "xiaomi,nabu"))
+		chip->batt_desc.num_properties--;
 	chip->batt_psy = devm_power_supply_register(chip->dev,
-			&batt_psy_desc, &supply_config);
+			&chip->batt_desc, &supply_config);
 	if (IS_ERR(chip->batt_psy)) {
 		if (PTR_ERR(chip->batt_psy) != -EPROBE_DEFER)
 			dev_err(&pdev->dev, "Failed to register battery\n");

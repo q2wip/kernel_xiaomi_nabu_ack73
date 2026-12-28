@@ -8,6 +8,7 @@
 #include <linux/completion.h>
 #include <linux/debugfs.h>
 #include <linux/device.h>
+#include <linux/hex.h>
 #include <linux/hrtimer.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
@@ -16,7 +17,10 @@
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/power_supply.h>
+#include <linux/security.h>
+#include <linux/unaligned.h>
 #include <linux/proc_fs.h>
 #include <linux/property.h>
 #include <linux/sched/clock.h>
@@ -61,6 +65,7 @@
 	S(SNK_DISCOVERY_DEBOUNCE_DONE),		\
 	S(SNK_WAIT_CAPABILITIES),		\
 	S(SNK_WAIT_CAPABILITIES_TIMEOUT),	\
+	S(SNK_REFRESH_SOURCE_CAPS),		\
 	S(SNK_NEGOTIATE_CAPABILITIES),		\
 	S(SNK_NEGOTIATE_PPS_CAPABILITIES),	\
 	S(SNK_NEGOTIATE_SPR_AVS_CAPABILITIES),	\
@@ -456,7 +461,28 @@ enum aug_req_type {
 	PD_SPR_AVS,
 };
 
+struct nabu_auth {
+	struct device *pd;
+	struct device *role;
+	struct power_supply *usb;
+	u16 adapter;
+	bool connected;
+	bool verifying;
+	bool seeded;
+	bool response_read;
+	bool pd_ok;
+	bool usb_ok;
+	bool verified;
+	unsigned long expires;
+	u8 pending;
+	u8 reply;
+	u32 data[4];
+};
+
+static void nabu_disconnect(struct tcpm_port *port);
+
 struct tcpm_port {
+	struct nabu_auth *nabu;
 	struct device *dev;
 
 	struct mutex lock;		/* tcpm state machine lock */
@@ -1363,6 +1389,8 @@ static int tcpm_set_roles(struct tcpm_port *port, bool attached, int state,
 			return ret;
 	}
 
+	if (!attached || port->pwr_role != role || port->data_role != data)
+		nabu_disconnect(port);
 	port->pwr_role = role;
 	port->data_role = data;
 	typec_set_data_role(port->typec_port, data);
@@ -1380,6 +1408,8 @@ static int tcpm_set_pwr_role(struct tcpm_port *port, enum typec_role role)
 	if (ret < 0)
 		return ret;
 
+	if (port->pwr_role != role)
+		nabu_disconnect(port);
 	port->pwr_role = role;
 	typec_set_pwr_role(port->typec_port, role);
 
@@ -1993,6 +2023,8 @@ static void tcpm_queue_vdm(struct tcpm_port *port, const u32 header,
 	mod_vdm_delayed_work(port, 0);
 }
 
+#include "tcpm_nabu.h"
+
 static void tcpm_queue_vdm_work(struct kthread_work *work)
 {
 	struct altmode_vdm_event *event = container_of(work,
@@ -2055,6 +2087,10 @@ static void svdm_consume_identity(struct tcpm_port *port, const u32 *p, int cnt)
 
 	memset(&port->mode_data, 0, sizeof(port->mode_data));
 
+	if (port->nabu) {
+		nabu_disconnect(port);
+		port->nabu->adapter = p[cnt - 1] & 0xffff;
+	}
 	port->partner_ident.id_header = vdo;
 	port->partner_ident.cert_stat = p[VDO_INDEX_CSTAT];
 	port->partner_ident.product = product;
@@ -2790,6 +2826,15 @@ static void tcpm_handle_vdm_request(struct tcpm_port *port,
 	for (i = 0; i < cnt; i++)
 		p[i] = le32_to_cpu(payload[i]);
 
+	if (nabu_receive(port, p, cnt, rx_sop_type))
+		return;
+
+	if (port->nabu && port->nabu->pending) {
+		nabu_request_failed(port);
+		if (port->ams == UNSTRUCTURED_VDMS)
+			tcpm_ams_finish(port);
+	}
+
 	adev = typec_match_altmode(port->port_altmode, ALTMODE_DISCOVERY_MAX,
 				   PD_VDO_VID(p[0]), PD_VDO_OPOS(p[0]));
 
@@ -2912,8 +2957,10 @@ static void tcpm_handle_vdm_request(struct tcpm_port *port,
 
 	if (rlen > 0)
 		tcpm_queue_vdm(port, response[0], &response[1], rlen - 1, response_tx_sop_type);
-	else
+	else {
 		port->vdm_sm_running = false;
+		nabu_discovered(port);
+	}
 }
 
 static unsigned int vdm_ready_timeout(u32 vdm_hdr)
@@ -2966,7 +3013,13 @@ static void vdm_run_state_machine(struct tcpm_port *port)
 			break;
 		}
 
-		/* TODO: AMS operation for Unstructured VDM */
+		if (port->nabu && !PD_VDO_SVDM(vdo_hdr) &&
+		    PD_VDO_VID(vdo_hdr) == NABU_SVID &&
+		    (!port->nabu->pending || port->ams != NONE_AMS ||
+		     tcpm_ams_start(port, UNSTRUCTURED_VDMS))) {
+			port->vdm_state = VDM_STATE_ERR_BUSY;
+			return;
+		}
 		if (PD_VDO_SVDM(vdo_hdr) && PD_VDO_CMDT(vdo_hdr) == CMDT_INIT) {
 			switch (PD_VDO_CMD(vdo_hdr)) {
 			case CMD_DISCOVER_IDENT:
@@ -3045,7 +3098,8 @@ static void vdm_run_state_machine(struct tcpm_port *port)
 			tcpm_log(port, "VDM Tx error, retry");
 			port->vdm_retries++;
 			port->vdm_state = VDM_STATE_READY;
-			if (PD_VDO_SVDM(vdo_hdr) && PD_VDO_CMDT(vdo_hdr) == CMDT_INIT)
+			if ((PD_VDO_SVDM(vdo_hdr) && PD_VDO_CMDT(vdo_hdr) == CMDT_INIT) ||
+			    port->ams == UNSTRUCTURED_VDMS)
 				tcpm_ams_finish(port);
 		} else {
 			tcpm_ams_finish(port);
@@ -3085,6 +3139,15 @@ static void vdm_run_state_machine(struct tcpm_port *port)
 		}
 		break;
 	case VDM_STATE_SEND_MESSAGE:
+		if (port->nabu && !PD_VDO_SVDM(vdo_hdr) &&
+		    PD_VDO_VID(vdo_hdr) == NABU_SVID &&
+		    (!port->nabu->pending || !nabu_sink(port) ||
+		     port->state != SNK_READY || port->ams != UNSTRUCTURED_VDMS)) {
+			if (port->ams == UNSTRUCTURED_VDMS)
+				tcpm_ams_finish(port);
+			port->vdm_state = VDM_STATE_ERR_BUSY;
+			break;
+		}
 		/* Prepare and send VDM */
 		memset(&msg, 0, sizeof(msg));
 		if (port->tx_sop_type == TCPC_TX_SOP_PRIME) {
@@ -3140,8 +3203,12 @@ static void vdm_state_machine_work(struct kthread_work *work)
 		 port->vdm_state != VDM_STATE_BUSY &&
 		 port->vdm_state != VDM_STATE_SEND_MESSAGE);
 
-	if (port->vdm_state < VDM_STATE_READY)
+	if (port->vdm_state < VDM_STATE_READY) {
 		port->vdm_sm_running = false;
+		if (port->nabu && port->nabu->pending)
+			nabu_request_failed(port);
+		nabu_discovered(port);
+	}
 
 	mutex_unlock(&port->lock);
 }
@@ -3886,6 +3953,7 @@ static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 		 * Some port partners do not support GET_STATUS, avoid soft reset the link to
 		 * prevent redundant power re-negotiation
 		 */
+		case SNK_REFRESH_SOURCE_CAPS:
 		case GET_STATUS_SEND:
 			tcpm_set_state(port, ready_state(port), 0);
 			break;
@@ -4970,6 +5038,8 @@ static int tcpm_set_charge(struct tcpm_port *port, bool charge)
 			return ret;
 	}
 	port->vbus_charge = charge;
+	if (port->nabu && port->nabu->usb)
+		power_supply_changed(port->nabu->usb);
 	power_supply_changed(port->psy);
 	return 0;
 }
@@ -4993,6 +5063,8 @@ static int tcpm_init_vbus(struct tcpm_port *port)
 	ret = port->tcpc->set_vbus(port->tcpc, false, false);
 	port->vbus_source = false;
 	port->vbus_charge = false;
+	if (port->nabu && port->nabu->usb)
+		power_supply_changed(port->nabu->usb);
 	return ret;
 }
 
@@ -5121,6 +5193,7 @@ static void tcpm_unregister_altmodes(struct tcpm_port *port)
 	struct pd_mode_data *modep_prime = &port->mode_data_prime;
 	int i;
 
+	nabu_disconnect(port);
 	for (i = 0; i < modep->altmodes && i < ALTMODE_DISCOVERY_MAX; i++) {
 		typec_unregister_altmode(port->partner_altmode[i]);
 		port->partner_altmode[i] = NULL;
@@ -5890,6 +5963,11 @@ static void run_state_machine(struct tcpm_port *port)
 			tcpm_set_state(port, hard_reset_state(port),
 				       port->timings.sink_wait_cap_time);
 		break;
+	case SNK_REFRESH_SOURCE_CAPS:
+		/* A verified adapter may advertise a new APDO. Keep the old contract on timeout. */
+		ret = tcpm_pd_send_control(port, PD_CTRL_GET_SOURCE_CAP, TCPC_TX_SOP);
+		tcpm_set_state_cond(port, SNK_READY, ret ? 0 : PD_T_SENDER_RESPONSE);
+		break;
 	case SNK_NEGOTIATE_CAPABILITIES:
 		port->pd_capable = true;
 		tcpm_set_partner_usb_comm_capable(port,
@@ -6184,6 +6262,7 @@ static void run_state_machine(struct tcpm_port *port)
 
 	/* Soft_Reset states */
 	case SOFT_RESET:
+		nabu_disconnect(port);
 		port->message_id = 0;
 		port->rx_msgid = -1;
 		/* remove existing capabilities */
@@ -6221,6 +6300,7 @@ static void run_state_machine(struct tcpm_port *port)
 		} else {
 			port->message_id = 0;
 			port->rx_msgid = -1;
+			nabu_disconnect(port);
 			/* remove existing capabilities */
 			tcpm_partner_source_caps_reset(port);
 			if (tcpm_pd_send_control(port, PD_CTRL_SOFT_RESET, TCPC_TX_SOP))
@@ -8556,6 +8636,7 @@ static enum power_supply_property tcpm_psy_props[] = {
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 	POWER_SUPPLY_PROP_CURRENT_MAX,
 	POWER_SUPPLY_PROP_CURRENT_NOW,
+	POWER_SUPPLY_PROP_AUTHENTIC,
 };
 
 static int tcpm_psy_get_online(struct tcpm_port *port,
@@ -8659,6 +8740,9 @@ static int tcpm_psy_get_prop(struct power_supply *psy,
 	int ret = 0;
 
 	switch (psp) {
+	case POWER_SUPPLY_PROP_AUTHENTIC:
+		val->intval = port->nabu && READ_ONCE(port->nabu->verified);
+		break;
 	case POWER_SUPPLY_PROP_USB_TYPE:
 		val->intval = port->usb_type;
 		break;
@@ -8807,6 +8891,8 @@ static int devm_tcpm_psy_register(struct tcpm_port *port)
 				   BIT(POWER_SUPPLY_USB_TYPE_PD_SPR_AVS);
 	port->psy_desc.properties = tcpm_psy_props;
 	port->psy_desc.num_properties = ARRAY_SIZE(tcpm_psy_props);
+	if (!port->nabu)
+		port->psy_desc.num_properties--;
 	port->psy_desc.get_property = tcpm_psy_get_prop;
 	port->psy_desc.set_property = tcpm_psy_set_prop;
 	port->psy_desc.property_is_writeable = tcpm_psy_prop_writeable;
@@ -8937,6 +9023,15 @@ struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc)
 		goto out_destroy_wq;
 	}
 
+	if (of_device_is_compatible(of_root, "xiaomi,nabu") &&
+	    device_property_present(dev, "xiaomi,charge-pump")) {
+		port->nabu = devm_kzalloc(dev, sizeof(*port->nabu), GFP_KERNEL);
+		if (!port->nabu) {
+			err = -ENOMEM;
+			goto out_role_sw_put;
+		}
+	}
+
 	err = devm_tcpm_psy_register(port);
 	if (err)
 		goto out_role_sw_put;
@@ -8960,6 +9055,8 @@ struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc)
 				     port->port_altmode, ALTMODE_DISCOVERY_MAX);
 	typec_port_register_cable_ops(port->port_altmode, ARRAY_SIZE(port->port_altmode),
 				      &tcpm_cable_ops);
+	if (port->nabu && nabu_register(port))
+		dev_warn(dev, "Nabu adapter verification unavailable\n");
 	port->registered = true;
 
 	mutex_lock(&port->lock);
@@ -8985,6 +9082,7 @@ void tcpm_unregister_port(struct tcpm_port *port)
 	int i;
 
 	port->registered = false;
+	nabu_unregister(port);
 	kthread_destroy_worker(port->wq);
 	port->wq = NULL;
 

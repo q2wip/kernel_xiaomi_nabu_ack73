@@ -305,6 +305,7 @@ struct ln8000_info {
 	bool stopping;
 	int request_uv;
 	int min_uv;
+	unsigned long ramp_at;
 	int pump_ua;
 	int fcc_ua;
 	int adjustments;
@@ -1093,16 +1094,17 @@ static int ln8000_apdo_limit(int max_uv, int max_ua)
 	return max_ua == 2000000 ? 1500000 : min(max_ua, 3000000);
 }
 
-static int ln8000_battery_limit(struct power_supply *fg)
+/* Nabu 4.14 FCC votes. Keep elevated currents inside a narrower thermal window. */
+static int ln8000_battery_limit(struct ln8000_info *info)
 {
-	unsigned int i;
+	int temp = ln8000_get(info->fg, POWER_SUPPLY_PROP_TEMP);
 
-	/* No digest bypass. Current gen4 FG lacks dual-pack authentication. */
-	for (i = 0; i < fg->desc->num_properties; i++)
-		if (fg->desc->properties[i] == POWER_SUPPLY_PROP_AUTHENTIC &&
-		    ln8000_get(fg, POWER_SUPPLY_PROP_AUTHENTIC) == 1)
-			return 4800000; /* unverified PD adapter */
-	return 2000000;
+	if (temp < 150 || temp >= 410 ||
+	    ln8000_get(info->fg, POWER_SUPPLY_PROP_AUTHENTIC) != 1)
+		return 2000000;
+	if (ln8000_get(info->typec_psy, POWER_SUPPLY_PROP_AUTHENTIC) != 1)
+		return 4800000;
+	return 6000000;
 }
 
 static bool ln8000_battery_ok(struct ln8000_info *info, int vbat, bool entry)
@@ -1172,8 +1174,9 @@ static int ln8000_pps_prepare(struct ln8000_info *info)
 	if (limit < 0 || info->min_uv <= 0)
 		return -EINVAL;
 	info->min_uv = max(info->min_uv, 5000000);
-	info->fcc_ua = ln8000_battery_limit(info->fg);
-	info->pump_ua = min(limit - NABU_BUCK_UA, info->fcc_ua / 2);
+	/* Start each session at the fallback limit, even with a verified pack. */
+	info->fcc_ua = 2000000;
+	info->pump_ua = 1000000;
 	ret = ln8000_set(tcpm, POWER_SUPPLY_PROP_CURRENT_NOW, info->pump_ua + NABU_BUCK_UA);
 	if (ret)
 		return ret;
@@ -1249,6 +1252,7 @@ static int ln8000_start(struct ln8000_info *info)
 		return -EIO;
 	}
 	info->deadline = jiffies + msecs_to_jiffies(1500);
+	info->ramp_at = jiffies + msecs_to_jiffies(1000);
 	mod_delayed_work(system_wq, &info->guard_work, msecs_to_jiffies(100));
 	power_supply_changed(info->psy_chg);
 	dev_info(info->dev, "PPS direct charging at %d uV, pump limit %d uA\n",
@@ -1267,22 +1271,52 @@ static int ln8000_step(struct ln8000_info *info, int vbat, int ibat, int iin)
 	return 0;
 }
 
+/* Negotiate headroom before raising IIN. Never hold irq_lock over PD I/O. */
+static int ln8000_ramp(struct ln8000_info *info, int target)
+{
+	struct power_supply *tcpm = info->typec_psy;
+	int next = min(target, info->pump_ua + 250000);
+	int ret;
+
+	ret = ln8000_set(tcpm, POWER_SUPPLY_PROP_CURRENT_NOW, next + NABU_BUCK_UA);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&info->irq_lock);
+	if (info->aborting || !info->chg_en || atomic_read(&info->detached) ||
+	    ln8000_get(tcpm, POWER_SUPPLY_PROP_ONLINE) != NABU_PPS_ONLINE ||
+	    ln8000_get(tcpm, POWER_SUPPLY_PROP_CURRENT_NOW) != next + NABU_BUCK_UA ||
+	    ln8000_get(tcpm, POWER_SUPPLY_PROP_VOLTAGE_NOW) != info->request_uv ||
+	    ln8000_battery_limit(info) < 2 * next ||
+	    ln8000_set_iin_limit(info, next) || ln8000_get_iin_limit(info) != next)
+		return -EIO;
+
+	info->pump_ua = next;
+	info->fcc_ua = 2 * next;
+	info->ramp_at = jiffies + msecs_to_jiffies(1000);
+	info->refresh = jiffies + msecs_to_jiffies(5000);
+	dev_info(info->dev, "PPS pump limit %d uA, target %d uA\n", next, target);
+	return 200;
+}
+
 /* Return the next polling interval, or a negative error to leave PPS. */
 static int ln8000_pps_tick(struct ln8000_info *info, int fg_uv)
 {
 	struct power_supply *tcpm = info->typec_psy;
 	union power_supply_propval ibat;
-	int vin, vbat, iin, step, ret, offset;
+	int vin, vbat, iin, step, ret, offset, limit, target, die;
+	bool ramp = false;
+
+	limit = ln8000_apdo_limit(ln8000_get(tcpm, POWER_SUPPLY_PROP_VOLTAGE_MAX),
+				  ln8000_get(tcpm, POWER_SUPPLY_PROP_CURRENT_MAX));
+	target = min(limit - NABU_BUCK_UA, ln8000_battery_limit(info) / 2);
 
 	if (ln8000_get(tcpm, POWER_SUPPLY_PROP_ONLINE) != NABU_PPS_ONLINE ||
 	    ln8000_get(tcpm, POWER_SUPPLY_PROP_VOLTAGE_NOW) != info->request_uv ||
 	    ln8000_get(tcpm, POWER_SUPPLY_PROP_CURRENT_NOW) != info->pump_ua + NABU_BUCK_UA ||
-	    ln8000_apdo_limit(ln8000_get(tcpm, POWER_SUPPLY_PROP_VOLTAGE_MAX),
-			      ln8000_get(tcpm, POWER_SUPPLY_PROP_CURRENT_MAX)) <
-			      info->pump_ua + NABU_BUCK_UA ||
+	    target < info->pump_ua ||
 	    ln8000_get(info->buck, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR) !=
 			POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE ||
-	    info->fcc_ua > ln8000_battery_limit(info->fg) ||
 	    power_supply_get_property(info->fg, POWER_SUPPLY_PROP_CURRENT_NOW, &ibat))
 		return -ENOTCONN;
 
@@ -1333,10 +1367,22 @@ static int ln8000_pps_tick(struct ln8000_info *info, int fg_uv)
 				info->taper = 0;
 			}
 			step = ln8000_step(info, vbat, ibat.intval, iin);
+			if (info->pump_ua > 1000000 || target > info->pump_ua) {
+				if (ln8000_get_adc_data(info, LN8000_ADC_CH_DIETEMP, &die) ||
+				    die < 0 || die >= 800)
+					return -ERANGE;
+				ramp = target > info->pump_ua && die < 700 &&
+				       time_after_eq(jiffies, info->ramp_at) &&
+				       vbat < NABU_FV_UV - 80000 && !info->vbat_regulated &&
+				       iin >= 100000 && iin <= info->pump_ua &&
+				       ibat.intval <= info->fcc_ua;
+			}
 		}
 	}
 	if (READ_ONCE(info->aborting) || atomic_read(&info->detached))
 		return -ENOTCONN;
+	if (ramp)
+		return ln8000_ramp(info, target);
 	if (step || time_after_eq(jiffies, info->refresh)) {
 		ret = ln8000_pps_voltage(info, info->request_uv + step * NABU_PPS_STEP_UV);
 		if (ret)
