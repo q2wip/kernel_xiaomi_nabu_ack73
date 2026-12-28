@@ -45,6 +45,7 @@ static void nabu_clear(struct tcpm_port *port)
 
 	a->seeded = false;
 	a->response_read = false;
+	a->refresh_caps = false;
 	a->pd_ok = false;
 	a->usb_ok = false;
 	a->expires = 0;
@@ -107,13 +108,28 @@ static void nabu_request_failed(struct tcpm_port *port)
 	a->reply = NABU_FAILED;
 }
 
+/* batterysecret can report success while its final VDM is still in flight. */
+static void nabu_refresh_caps(struct tcpm_port *port)
+{
+	struct nabu_auth *a = port->nabu;
+
+	if (!a || !a->refresh_caps || !a->verified || !nabu_sink(port) ||
+	    port->pps_data.active || port->state != SNK_READY ||
+	    port->ams != NONE_AMS || port->vdm_sm_running)
+		return;
+	a->refresh_caps = false;
+	port->upcoming_state = SNK_REFRESH_SOURCE_CAPS;
+	tcpm_ams_start(port, GET_SOURCE_CAPABILITIES);
+}
+
 static bool nabu_receive(struct tcpm_port *port, const u32 *p, int cnt,
 			 enum tcpm_transmit_type sop)
 {
 	struct nabu_auth *a = port->nabu;
 	u8 cmd;
 
-	if (!a || !a->connected || !cnt || PD_VDO_SVDM(p[0]) || PD_VDO_VID(p[0]) != NABU_SVID)
+	if (!a || !a->connected || !cnt || PD_VDO_SVDM(p[0]) ||
+	    PD_VDO_VID(p[0]) != NABU_SVID)
 		return false;
 	cmd = a->pending;
 	if (!cmd || sop != TCPC_TX_SOP || port->vdm_state != VDM_STATE_BUSY ||
@@ -142,6 +158,7 @@ static bool nabu_receive(struct tcpm_port *port, const u32 *p, int cnt,
 		memcpy(a->data, p + 1, sizeof(a->data));
 	else if (cmd <= NABU_TEMP)
 		a->data[0] = p[1];
+	nabu_refresh_caps(port);
 	return true;
 }
 
@@ -268,11 +285,8 @@ static ssize_t nabu_result(struct tcpm_port *port, const char *buf, size_t len, 
 		WRITE_ONCE(a->verified, true);
 		power_supply_changed(port->psy);
 		dev_info(port->dev, "Nabu adapter verified by batterysecret\n");
-		if (!port->pps_data.active && port->state == SNK_READY &&
-		    port->ams == NONE_AMS && !port->vdm_sm_running) {
-			port->upcoming_state = SNK_REFRESH_SOURCE_CAPS;
-			tcpm_ams_start(port, GET_SOURCE_CAPABILITIES);
-		}
+		a->refresh_caps = true;
+		nabu_refresh_caps(port);
 	}
 	return len;
 }

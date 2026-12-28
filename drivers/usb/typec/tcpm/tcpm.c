@@ -470,6 +470,7 @@ struct nabu_auth {
 	bool verifying;
 	bool seeded;
 	bool response_read;
+	bool refresh_caps;
 	bool pd_ok;
 	bool usb_ok;
 	bool verified;
@@ -3208,6 +3209,7 @@ static void vdm_state_machine_work(struct kthread_work *work)
 		if (port->nabu && port->nabu->pending)
 			nabu_request_failed(port);
 		nabu_discovered(port);
+		nabu_refresh_caps(port);
 	}
 
 	mutex_unlock(&port->lock);

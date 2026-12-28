@@ -192,6 +192,7 @@ struct fg_dma_partition {
 
 struct qcom_fg_chip {
 	struct power_supply_desc batt_desc;
+	bool nabu;
 	bool packs_verified;
 	struct device *dev;
 	unsigned int base;
@@ -1077,6 +1078,15 @@ static int qcom_fg_gen3_get_temp_threshold(struct qcom_fg_chip *chip,
  * BATTERY STATUS, GEN4
  * ***********************/
 
+static int qcom_fg_gen4_sram_read(struct qcom_fg_chip *chip, u16 sram_addr,
+				  u8 offset, u8 *val, int len);
+
+static int nabu_batt_temp(const u8 *raw)
+{
+	/* Gen4 firmware reports signed quarter degrees in SRAM word 328. */
+	return sign_extend32(get_unaligned_le16(raw), 9) * 10 / 4;
+}
+
 /**
  * @brief qcom_fg_gen4_get_temperature() - Get temperature of battery
  *
@@ -1089,6 +1099,14 @@ static int qcom_fg_gen4_get_temperature(struct qcom_fg_chip *chip, int *val)
 	int temp;
 	u8 readval[2];
 	int ret;
+
+	if (chip->nabu && READ_ONCE(chip->gen4_sram_ok)) {
+		ret = qcom_fg_gen4_sram_read(chip, BATT_TEMP_WORD, 0, readval, 2);
+		if (ret)
+			return ret;
+		*val = nabu_batt_temp(readval);
+		return 0;
+	}
 
 	ret = qcom_fg_read(chip, readval, ADC_RR_BATT_TEMP_LSB, 2);
 	if (ret) {
@@ -2970,7 +2988,7 @@ static int qcom_fg_gen4_hw_init(struct qcom_fg_chip *chip)
 			 ret);
 		return 0;
 	}
-	chip->gen4_sram_ok = true;
+	WRITE_ONCE(chip->gen4_sram_ok, true);
 
 	ret = qcom_fg_gen4_load_profile(chip);
 	ready = !ret && of_property_present(node, "qcom,fg-profile-data");
@@ -2993,7 +3011,7 @@ static int qcom_fg_gen4_hw_init(struct qcom_fg_chip *chip)
 		dev_warn(chip->dev,
 			 "Failed to initialize FG capacity: %d\n", ret);
 
-	if (chip->batt_desc.num_properties == ARRAY_SIZE(qcom_fg_props)) {
+	if (chip->nabu) {
 		ready = ready && !ret && of_chosen &&
 			!of_property_read_string(of_chosen, "bootargs", &args) &&
 			nabu_packs_verified(args);
@@ -3093,7 +3111,8 @@ static int qcom_fg_probe(struct platform_device *pdev)
 	supply_config.fwnode = dev_fwnode(&pdev->dev);
 
 	chip->batt_desc = batt_psy_desc;
-	if (!chip->gen4 || !of_device_is_compatible(of_root, "xiaomi,nabu"))
+	chip->nabu = chip->gen4 && of_device_is_compatible(of_root, "xiaomi,nabu");
+	if (!chip->nabu)
 		chip->batt_desc.num_properties--;
 	chip->batt_psy = devm_power_supply_register(chip->dev,
 			&chip->batt_desc, &supply_config);
