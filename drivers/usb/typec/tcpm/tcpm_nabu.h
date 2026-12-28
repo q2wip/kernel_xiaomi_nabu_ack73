@@ -142,12 +142,19 @@ static bool nabu_receive(struct tcpm_port *port, const u32 *p, int cnt,
 	port->vdm_state = VDM_STATE_DONE;
 	port->vdm_sm_running = false;
 	tcpm_ams_finish(port);
+	/*
+	 * The d561 returns one VDO with its seed ACK. Only the subsequent
+	 * full authentication response can be presented for verification.
+	 */
 	if ((cmd <= NABU_TEMP && cnt != 2) ||
-	    (cmd == NABU_SEED && cnt != 1 && cnt != 5) ||
+	    (cmd == NABU_SEED && cnt != 1 && cnt != 5 &&
+	     !(a->adapter == 0xd561 && cnt == 2)) ||
 	    (cmd == NABU_AUTH && cnt != 5) ||
 	    (cmd >= NABU_VERIFIED && cnt != 1 && cnt != 2) ||
 	    ((cmd == NABU_SEED || cmd == NABU_AUTH) &&
 	     time_after_eq(jiffies, a->expires))) {
+		dev_warn_ratelimited(port->dev, "Nabu adapter rejected reply %u, objects %d\n",
+				     cmd, cnt);
 		nabu_request_failed(port);
 		return true;
 	}
@@ -275,6 +282,8 @@ static ssize_t nabu_result(struct tcpm_port *port, const char *buf, size_t len, 
 		return -EINVAL;
 
 	guard(mutex)(&port->lock);
+	dev_info_ratelimited(port->dev, "Nabu adapter %s verdict: %d\n",
+			     usb ? "USB" : "PD", pass);
 	if (!pass) {
 		nabu_clear(port);
 		a->reply = a->connected ? NABU_CONNECTED : NABU_DISCONNECTED;
