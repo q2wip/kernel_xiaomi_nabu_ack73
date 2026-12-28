@@ -1301,6 +1301,12 @@ static int nt36523_prepare(struct drm_panel *panel)
 	struct panel_info *pinfo = to_panel_info(panel);
 	int ret;
 
+	/* A missed video-stop notification belongs to the previous blank. */
+	if (pinfo->sleep_pending) {
+		dev_warn_ratelimited(panel->dev, "DT2W missed DSI video stop\n");
+		pinfo->sleep_pending = false;
+	}
+
 	if (!pinfo->power_kept) {
 		ret = regulator_enable(pinfo->vddio);
 		if (ret) {
@@ -1360,6 +1366,7 @@ static int nt36523_video_idle(struct notifier_block *nb, unsigned long event,
 
 	pinfo->sleep_pending = false;
 	nt36523_display_sleep(pinfo);
+	dev_info_once(pinfo->panel.dev, "DT2W panel sleep after DSI video stop\n");
 	return NOTIFY_OK;
 }
 
@@ -1391,9 +1398,12 @@ static int nt36523_unprepare(struct drm_panel *panel)
 {
 	struct panel_info *pinfo = to_panel_info(panel);
 
-	/* Do not carry a missed notification into the next blank cycle. */
-	pinfo->sleep_pending = false;
-	if (READ_ONCE(nt36523_doubleclick_enabled)) {
+	/*
+	 * prepare_prev_first puts panel unprepare BEFORE DSI post_disable.
+	 * Keep the pending sleep and power until VIDEO_STOPPED can issue
+	 * Display Off / Sleep In, even if DT2W was toggled during blank.
+	 */
+	if (pinfo->sleep_pending || READ_ONCE(nt36523_doubleclick_enabled)) {
 		/*
 		 * Keep vddio on and explicitly leave reset deasserted so the TDDI
 		 * stays powered in wake-gesture mode while the display is off.
