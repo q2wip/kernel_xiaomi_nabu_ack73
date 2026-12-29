@@ -61,7 +61,7 @@
 #define ICP_DEV_TYPE_TO_CLK_TYPE(dev_type) \
 	((dev_type == CAM_ICP_RES_TYPE_BPS) ? ICP_CLK_HW_BPS : ICP_CLK_HW_IPE)
 
-#define ICP_IPE_GUARD_SIZE (32 * SZ_1M)
+#define ICP_IPE_VIDEO_GUARD_SIZE (16 * SZ_1M)
 
 #ifdef CONFIG_MACH_XIAOMI_SM8150
 #define ICP_DEVICE_IDLE_TIMEOUT 3000
@@ -2216,10 +2216,10 @@ static void cam_icp_free_hfi_mem(void)
 	if (rc)
 		CAM_ERR(CAM_ICP, "failed to unreserve sec heap");
 
-	if (icp_hw_mgr.hfi_mem.ipe_guard.mem_handle) {
-		cam_mem_mgr_release_mem(&icp_hw_mgr.hfi_mem.ipe_guard);
-		memset(&icp_hw_mgr.hfi_mem.ipe_guard, 0,
-			sizeof(icp_hw_mgr.hfi_mem.ipe_guard));
+	if (icp_hw_mgr.hfi_mem.video_guard.mem_handle) {
+		cam_mem_mgr_release_mem(&icp_hw_mgr.hfi_mem.video_guard);
+		memset(&icp_hw_mgr.hfi_mem.video_guard, 0,
+			sizeof(icp_hw_mgr.hfi_mem.video_guard));
 	}
 
 	cam_smmu_dealloc_qdss(icp_hw_mgr.iommu_hdl);
@@ -2292,7 +2292,7 @@ static int cam_icp_alloc_sfr_mem(struct cam_mem_mgr_memory_desc *sfr)
 	return rc;
 }
 
-static int cam_icp_alloc_ipe_guard_mem(struct cam_mem_mgr_memory_desc *guard)
+static int cam_icp_alloc_video_guard_mem(struct cam_mem_mgr_memory_desc *guard)
 {
 	int rc;
 	struct cam_mem_mgr_request_desc alloc;
@@ -2300,7 +2300,7 @@ static int cam_icp_alloc_ipe_guard_mem(struct cam_mem_mgr_memory_desc *guard)
 
 	memset(&alloc, 0, sizeof(alloc));
 	memset(&out, 0, sizeof(out));
-	alloc.size = ICP_IPE_GUARD_SIZE;
+	alloc.size = ICP_IPE_VIDEO_GUARD_SIZE;
 	alloc.align = 0;
 	/*
 	 * Allocate from the IO region instead of the tightly sized shared
@@ -2314,7 +2314,7 @@ static int cam_icp_alloc_ipe_guard_mem(struct cam_mem_mgr_memory_desc *guard)
 
 	*guard = out;
 	CAM_DBG(CAM_ICP,
-		"ipe guard kva: %llX, iova: %x, hdl: %x, len: %lld",
+		"ipe video guard kva: %llX, iova: %x, hdl: %x, len: %lld",
 		out.kva, out.iova, out.mem_handle, out.len);
 
 	return rc;
@@ -2466,13 +2466,13 @@ static int cam_icp_allocate_hfi_mem(void)
 		goto sec_heap_alloc_failed;
 	}
 
-	rc = cam_icp_alloc_ipe_guard_mem(&icp_hw_mgr.hfi_mem.ipe_guard);
+	rc = cam_icp_alloc_video_guard_mem(&icp_hw_mgr.hfi_mem.video_guard);
 	if (rc) {
 		CAM_WARN(CAM_ICP,
-			"Unable to allocate IPE guard memory, continuing: %d",
+			"Unable to allocate IPE video guard memory, continuing: %d",
 			rc);
-		memset(&icp_hw_mgr.hfi_mem.ipe_guard, 0,
-			sizeof(icp_hw_mgr.hfi_mem.ipe_guard));
+		memset(&icp_hw_mgr.hfi_mem.video_guard, 0,
+			sizeof(icp_hw_mgr.hfi_mem.video_guard));
 		rc = 0;
 	}
 
@@ -3730,7 +3730,7 @@ static int cam_icp_mgr_process_cmd_desc(struct cam_icp_hw_mgr *hw_mgr,
 	struct bps_frame_process_data *bps_frame_process_data = NULL;
 	struct frame_set *ipe_set = NULL;
 	struct frame_buffer *bps_bufs = NULL;
-	uint32_t ipe_guard_iova = hw_mgr->hfi_mem.ipe_guard.iova;
+	uint32_t video_guard_iova = hw_mgr->hfi_mem.video_guard.iova;
 
 	cmd_desc = (struct cam_cmd_buf_desc *)
 		((uint32_t *) &packet->payload + packet->cmd_buf_offset/4);
@@ -3809,24 +3809,19 @@ static int cam_icp_mgr_process_cmd_desc(struct cam_icp_hw_mgr *hw_mgr,
 				}
 			}
 			/*
-			 * CamX may leave configured IPE input/output or metadata
-			 * slots unpatched for a request (e.g. preview requests
-			 * without video output, or ZSLSnapshotYUVHAL reference
-			 * outputs). Never expose a zero IOVA to firmware: ICP
-			 * firmware is mapped at IOVA 0, so an IPE write would
-			 * corrupt its code and page tables and trigger a firmware
-			 * prefetch abort/recovery. Pre-fill every slot with the
-			 * guard IOVA; cam_packet_util_process_patches() overwrites
-			 * placeholders for all buffers actually present.
+			 * CamX keeps the IPE video output port configured even
+			 * when a request carries no buffer for it. Never expose a
+			 * zero IOVA to firmware: ICP firmware is mapped at IOVA 0,
+			 * so the IPE write engine would corrupt its code and page
+			 * tables. Patches overwrite this placeholder whenever a
+			 * real video output buffer is present in the request.
 			 */
-			if (ipe_guard_iova) {
-				for (j = 0; j < IPE_IO_IMAGES_MAX; j++) {
-					for (k = 0; k < MAX_NUM_OF_IMAGE_PLANES; k++) {
-						ipe_set->buffers[j].buf_ptr[k] =
-							ipe_guard_iova;
-						ipe_set->buffers[j].meta_buf_ptr[k] =
-							ipe_guard_iova;
-					}
+			if (video_guard_iova) {
+				for (k = 0; k < MAX_NUM_OF_IMAGE_PLANES; k++) {
+					ipe_set->buffers[IPE_OUTPUT_IMAGE_VIDEO].buf_ptr[k] =
+						video_guard_iova;
+					ipe_set->buffers[IPE_OUTPUT_IMAGE_VIDEO].meta_buf_ptr[k] =
+						video_guard_iova;
 				}
 			}
 		}
