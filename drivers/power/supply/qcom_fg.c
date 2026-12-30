@@ -41,6 +41,10 @@
 #define PARAM_ADDR_BATT_CURRENT_CP	0x1a8
 
 /* RRADC */
+#define ADC_RR_BATT_THERM_CFG		0x281
+#define BATT_THERM_PULL_UP_MASK		GENMASK(1, 0)
+#define BATT_THERM_PULL_UP_100K		2
+#define ADC_RR_BATT_THERM_FREQ		0x282
 #define ADC_RR_BATT_TEMP_LSB		0x288
 
 /* MEMIF */
@@ -84,6 +88,8 @@
 #define ALG_ACTIVE_PEEK_CFG			0xac
 #define ALG_ACTIVE_BIT				BIT(3)
 
+#define BATT_THERM_CONFIG_WORD			3
+#define BATT_THERM_COEFF_WORD			4
 #define BATT_TEMP_WORD				328
 #define NOM_CAP_WORD				271
 #define ACT_BATT_CAP_WORD_V1			285
@@ -194,6 +200,7 @@ struct qcom_fg_chip {
 	struct power_supply_desc batt_desc;
 	bool nabu;
 	bool packs_verified;
+	bool therm_ready;
 	struct device *dev;
 	unsigned int base;
 	struct regmap *regmap;
@@ -1100,7 +1107,11 @@ static int qcom_fg_gen4_get_temperature(struct qcom_fg_chip *chip, int *val)
 	u8 readval[2];
 	int ret;
 
-	if (chip->nabu && READ_ONCE(chip->gen4_sram_ok)) {
+	if (chip->nabu) {
+		/* An uncalibrated RRADC sample is not a temperature. */
+		if (!smp_load_acquire(&chip->therm_ready))
+			return -ENODATA;
+
 		ret = qcom_fg_gen4_sram_read(chip, BATT_TEMP_WORD, 0, readval, 2);
 		if (ret)
 			return ret;
@@ -2932,6 +2943,53 @@ static bool nabu_packs_verified(const char *args)
 	return found;
 }
 
+/*
+ * The K82 Sunwoda thermistor calibration is outside the 416-byte profile.
+ * Match the board's Gen4 setup even when the bootloader cached the profile.
+ */
+static int nabu_init_thermistor(struct qcom_fg_chip *chip)
+{
+	static const u16 coeff[] = { 0x2319, 0x0cb5, 0xdb70, 0xc48e, 0x856b };
+	u8 data[sizeof(coeff)], check[sizeof(coeff)];
+	u8 center = 0x70, freq = 8, val;
+	int ret, i;
+
+	for (i = 0; i < ARRAY_SIZE(coeff); i++)
+		put_unaligned_le16(coeff[i], data + 2 * i);
+
+	ret = qcom_fg_gen4_sram_write(chip, BATT_THERM_COEFF_WORD, 0, data, sizeof(data));
+	if (ret)
+		return ret;
+	ret = qcom_fg_gen4_sram_write(chip, BATT_THERM_CONFIG_WORD, 1, &center, 1);
+	if (ret)
+		return ret;
+	ret = qcom_fg_masked_write(chip, ADC_RR_BATT_THERM_CFG,
+				   BATT_THERM_PULL_UP_MASK, BATT_THERM_PULL_UP_100K);
+	if (ret)
+		return ret;
+	ret = qcom_fg_write(chip, &freq, ADC_RR_BATT_THERM_FREQ, 1);
+	if (ret)
+		return ret;
+
+	ret = qcom_fg_gen4_sram_read(chip, BATT_THERM_COEFF_WORD, 0, check, sizeof(check));
+	if (ret || memcmp(check, data, sizeof(data)))
+		return ret ?: -EIO;
+	ret = qcom_fg_gen4_sram_read(chip, BATT_THERM_CONFIG_WORD, 1, &val, 1);
+	if (ret || val != center)
+		return ret ?: -EIO;
+	ret = qcom_fg_read(chip, &val, ADC_RR_BATT_THERM_CFG, 1);
+	if (ret || (val & BATT_THERM_PULL_UP_MASK) != BATT_THERM_PULL_UP_100K)
+		return ret ?: -EIO;
+	ret = qcom_fg_read(chip, &val, ADC_RR_BATT_THERM_FREQ, 1);
+	if (ret || val != freq)
+		return ret ?: -EIO;
+
+	/* Publish the completed calibration to concurrent temperature readers. */
+	smp_store_release(&chip->therm_ready, true);
+	dev_info(chip->dev, "Nabu Gen4 thermistor calibration verified\n");
+	return 0;
+}
+
 static int qcom_fg_gen4_hw_init(struct qcom_fg_chip *chip)
 {
 	struct device_node *node = chip->dev->of_node;
@@ -3005,6 +3063,14 @@ static int qcom_fg_gen4_hw_init(struct qcom_fg_chip *chip)
 	if (ret)
 		dev_warn(chip->dev,
 			 "Failed to configure FG parameters: %d\n", ret);
+
+	if (chip->nabu && ready) {
+		ret = nabu_init_thermistor(chip);
+		if (ret) {
+			dev_err(chip->dev, "Nabu thermistor setup failed: %d\n", ret);
+			ready = false;
+		}
+	}
 
 	ret = qcom_fg_gen4_init_capacity(chip);
 	if (ret)
