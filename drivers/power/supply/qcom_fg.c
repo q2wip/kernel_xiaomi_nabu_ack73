@@ -18,6 +18,7 @@
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
 #include <linux/string.h>
+#include <linux/timekeeping.h>
 #include <linux/types.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
@@ -201,6 +202,7 @@ struct qcom_fg_chip {
 	bool nabu;
 	bool packs_verified;
 	bool therm_ready;
+	bool soc_tracking;
 	struct device *dev;
 	unsigned int base;
 	struct regmap *regmap;
@@ -232,6 +234,9 @@ struct qcom_fg_chip {
 	struct completion soc_ready;
 
 	/* Smoothed capacity state */
+	struct mutex soc_lock;
+	time64_t soc_sample_sec;
+	time64_t soc_change_sec;
 	int raw_soc;
 	int batt_soc;
 	unsigned long last_soc_change_jiffies;
@@ -715,6 +720,8 @@ static int qcom_fg_read_raw_capacity(struct qcom_fg_chip *chip, u8 *raw_msoc,
 		 */
 		dev_dbg(chip->dev,
 			"MSOC shadow mismatch after retries, using min\n");
+		if (chip->nabu)
+			return -ENODATA;
 		msoc = min(cap[0], cap[1]);
 	} else {
 		msoc = cap[0];
@@ -738,6 +745,59 @@ static int qcom_fg_read_raw_capacity(struct qcom_fg_chip *chip, u8 *raw_msoc,
 	return 0;
 }
 
+/*
+ * MSOC is already monotonic in the gauge. Do not gate its progress on
+ * instantaneous current: a wakeup can draw more than a USB host provides.
+ * Allow catch-up only for time actually spent between samples, not for
+ * hours spent at the same level while polling. Never defer critical SOC
+ * or entry into the charge pump's >= 95% exclusion zone.
+ */
+static int nabu_soc_step(int last, int target, time64_t gap, time64_t elapsed)
+{
+	int step;
+
+	if (last < 0 || (target <= 2 && target < last))
+		return target;
+	if (target >= 95 && last < 95)
+		return 95;
+	if (elapsed < 20)
+		return last;
+
+	step = clamp_t(time64_t, gap / 20, 1, 100);
+	return last + clamp(target - last, -step, step);
+}
+
+static int nabu_refresh_soc(struct qcom_fg_chip *chip, int *val)
+{
+	time64_t now;
+	int last, target, ret;
+
+	guard(mutex)(&chip->soc_lock);
+	now = ktime_get_boottime_seconds();
+	last = chip->batt_soc;
+	if (last >= 0 && now == chip->soc_sample_sec) {
+		*val = last;
+		return 0;
+	}
+
+	ret = qcom_fg_read_raw_capacity(chip, NULL, &target);
+	if (ret)
+		return ret;
+	if (target >= 95 && READ_ONCE(chip->status) == POWER_SUPPLY_STATUS_FULL)
+		target = 100;
+	chip->raw_soc = target;
+	*val = nabu_soc_step(last, target, now - chip->soc_sample_sec,
+			     now - chip->soc_change_sec);
+	chip->soc_sample_sec = now;
+	if (*val != last) {
+		chip->batt_soc = *val;
+		chip->soc_change_sec = now;
+		if (last >= 0 && chip->batt_psy)
+			power_supply_changed(chip->batt_psy);
+	}
+	return 0;
+}
+
 /**
  * @brief qcom_fg_get_capacity() - Get remaining capacity of battery
  *
@@ -747,6 +807,12 @@ static int qcom_fg_read_raw_capacity(struct qcom_fg_chip *chip, u8 *raw_msoc,
  */
 static int qcom_fg_get_capacity(struct qcom_fg_chip *chip, int *val)
 {
+	if (chip->nabu) {
+		if (!READ_ONCE(chip->soc_tracking))
+			return -ENODATA;
+		return nabu_refresh_soc(chip, val);
+	}
+
 	if (chip->gen4 && READ_ONCE(chip->batt_soc) >= 0) {
 		*val = READ_ONCE(chip->batt_soc);
 		return 0;
@@ -2825,6 +2891,13 @@ static void qcom_fg_soc_monitor_work(struct work_struct *work)
 	if (!chip->gen4)
 		return;
 
+	if (chip->nabu) {
+		if (!READ_ONCE(chip->soc_tracking))
+			return;
+		nabu_refresh_soc(chip, &raw_pct);
+		goto algorithms;
+	}
+
 	if (chip->ops && chip->ops->get_current)
 		have_cur = !chip->ops->get_current(chip, &current_ua);
 
@@ -2838,6 +2911,7 @@ static void qcom_fg_soc_monitor_work(struct work_struct *work)
 			power_supply_changed(chip->batt_psy);
 	}
 
+algorithms:
 	if (chip->gen4_sram_ok)
 		qcom_fg_gen4_algorithms_update(chip);
 
@@ -3116,6 +3190,7 @@ static int qcom_fg_probe(struct platform_device *pdev)
 	chip->batt_soc = -1;
 	chip->cycle_last_bucket = -1;
 
+	mutex_init(&chip->soc_lock);
 	mutex_init(&chip->dma_lock);
 	mutex_init(&chip->cl_lock);
 	mutex_init(&chip->cycle_lock);
@@ -3225,6 +3300,10 @@ static int qcom_fg_probe(struct platform_device *pdev)
 			return ret;
 		}
 	}
+
+	/* Ignore transient MSOC during the initial profile restart. */
+	if (chip->nabu)
+		WRITE_ONCE(chip->soc_tracking, true);
 
 	/* Initialize SRAM */
 	if (of_device_is_compatible(pdev->dev.of_node, "qcom,pmi8994-fg")) {
@@ -3373,6 +3452,17 @@ static void qcom_fg_remove(struct platform_device *pdev)
 	return;
 }
 
+static int qcom_fg_resume(struct device *dev)
+{
+	struct qcom_fg_chip *chip = dev_get_drvdata(dev);
+
+	if (chip->nabu)
+		mod_delayed_work(system_wq, &chip->soc_monitor_work, 0);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(qcom_fg_pm_ops, NULL, qcom_fg_resume);
+
 static const struct of_device_id fg_match_id_table[] = {
 	{ .compatible = "qcom,pmi8994-fg", .data = &ops_fg },
 	{ .compatible = "qcom,pmi8998-fg", .data = &ops_fg_gen3 },
@@ -3387,6 +3477,7 @@ static struct platform_driver qcom_fg_driver = {
 	.driver = {
 		.name = "qcom-fg",
 		.of_match_table = fg_match_id_table,
+		.pm = pm_sleep_ptr(&qcom_fg_pm_ops),
 	},
 };
 
