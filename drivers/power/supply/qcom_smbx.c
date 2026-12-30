@@ -269,6 +269,7 @@ struct smb_chip {
 	struct power_supply *tcpm;
 	struct mutex input_lock;
 	bool inhibited;
+	atomic_t apsd_retries;
 	bool ready;
 };
 
@@ -563,6 +564,20 @@ static void smb_stop_updates(void *data)
 	chip->ready = false;
 }
 
+/* BC1.2 may never complete once the USB data lines are in use. */
+static int smb_typec_fallback(struct smb_chip *chip)
+{
+	union power_supply_propval val;
+
+	if (power_supply_get_property(chip->tcpm, POWER_SUPPLY_PROP_ONLINE, &val) ||
+	    val.intval != 1 ||
+	    power_supply_get_property(chip->tcpm, POWER_SUPPLY_PROP_USB_TYPE, &val) ||
+	    val.intval != POWER_SUPPLY_USB_TYPE_C)
+		return POWER_SUPPLY_USB_TYPE_UNKNOWN;
+
+	return POWER_SUPPLY_USB_TYPE_C;
+}
+
 static void smb_status_change_work(struct work_struct *work)
 {
 	unsigned int charger_type, current_ua;
@@ -573,6 +588,7 @@ static void smb_status_change_work(struct work_struct *work)
 	chip = container_of(work, struct smb_chip, status_change_work.work);
 	guard(mutex)(&chip->input_lock);
 	if (chip->tcpm && (chip->inhibited || smb_pd_limit(chip, NULL))) {
+		atomic_set(&chip->apsd_retries, 0);
 		rc = smb_apply_input(chip, 0);
 		if (rc || smb_pd_limit(chip, NULL) < 0)
 			schedule_delayed_work(&chip->status_change_work, msecs_to_jiffies(500));
@@ -617,6 +633,24 @@ static void smb_status_change_work(struct work_struct *work)
 	}
 
 	if (rc < 0) {
+		if (chip->tcpm) {
+			/* Recheck after the sleeps. Never restart BC1.2 over a PD contract. */
+			if (smb_pd_limit(chip, NULL) ||
+			    smb_typec_fallback(chip) != POWER_SUPPLY_USB_TYPE_C)
+				return;
+			if (atomic_read(&chip->apsd_retries) >= 2) {
+				/* Drop a stale high limit without raising a lower one. */
+				rc = smb_get_current_limit(chip, &current_ua);
+				if (!rc && current_ua > 500000)
+					rc = smb_apply_input(chip, 500000);
+				if (rc)
+					schedule_delayed_work(&chip->status_change_work,
+							      msecs_to_jiffies(1000));
+				power_supply_changed(chip->chg_psy);
+				return;
+			}
+			atomic_inc(&chip->apsd_retries);
+		}
 		rc = regmap_update_bits(chip->regmap, chip->base + CMD_APSD,
 					APSD_RERUN_BIT, APSD_RERUN_BIT);
 		schedule_delayed_work(&chip->status_change_work,
@@ -795,7 +829,7 @@ static int smb_get_property(struct power_supply *psy,
 		ret = smb_apsd_get_charger_type(chip, &val->intval);
 		/* Keep USBIN events readable while BC1.2 detection is pending. */
 		if (chip->tcpm && ret == -EAGAIN) {
-			val->intval = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+			val->intval = smb_typec_fallback(chip);
 			return 0;
 		}
 		return ret;
@@ -868,6 +902,7 @@ static irqreturn_t smb_handle_usb_plugin(int irq, void *data)
 {
 	struct smb_chip *chip = data;
 
+	atomic_set(&chip->apsd_retries, 0);
 	power_supply_changed(chip->chg_psy);
 
 	schedule_delayed_work(&chip->status_change_work,
@@ -1268,7 +1303,8 @@ static int smb_probe(struct platform_device *pdev)
 	memcpy(desc, &smb_psy_desc, sizeof(smb_psy_desc));
 	if (chip->tcpm) {
 		desc->external_power_changed = smb_external_power_changed;
-		desc->usb_types |= BIT(POWER_SUPPLY_USB_TYPE_PD) |
+		desc->usb_types |= BIT(POWER_SUPPLY_USB_TYPE_C) |
+				   BIT(POWER_SUPPLY_USB_TYPE_PD) |
 				   BIT(POWER_SUPPLY_USB_TYPE_PD_PPS);
 		desc->charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
 			BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE);
