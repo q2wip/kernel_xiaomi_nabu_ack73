@@ -9,7 +9,6 @@
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-dma-contig.h>
 
-#include "iris_ctrls.h"
 #include "iris_vidc.h"
 #include "iris_instance.h"
 #include "iris_vdec.h"
@@ -65,19 +64,15 @@ static int iris_add_session(struct iris_inst *inst)
 	struct iris_inst *iter;
 	u32 count = 0;
 
-	mutex_lock(&core->lock);
+	guard(mutex)(&core->lock);
 
 	list_for_each_entry(iter, &core->instances, list)
 		count++;
 
-	if (count >= core->iris_platform_data->max_session_count) {
-		mutex_unlock(&core->lock);
+	if (count >= core->iris_platform_data->max_session_count)
 		return -EBUSY;
-	}
 
 	list_add_tail(&inst->list, &core->instances);
-
-	mutex_unlock(&core->lock);
 
 	return 0;
 }
@@ -222,8 +217,6 @@ int iris_open(struct file *filp)
 		ret = -EINVAL;
 		goto fail_m2m_release;
 	}
-
-	iris_session_init_caps(core);
 
 	if (inst->domain == DECODER)
 		ret = iris_vdec_inst_init(inst);
